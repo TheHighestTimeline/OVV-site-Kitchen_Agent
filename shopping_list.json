@@ -1,0 +1,21 @@
+{
+  "store": "aldi",
+  "items": [
+    "frozen broccoli florets",
+    "bell pepper",
+    "tomato paste",
+    "romaine lettuce",
+    "canned diced tomatoes",
+    "sesame seeds",
+    "baby potatoes",
+    "fresh rosemary",
+    "canned crushed tomatoes",
+    "hamburger buns",
+    "panko breadcrumbs"
+  ],
+  "skip_items": [
+    "green onions"
+  ],
+  "last_updated": "2026-05-10",
+  "_note": "Update 'items' and 'skip_items' each week before the scheduled task runs. Items in skip_items will be skipped (you already have them)."
+}
