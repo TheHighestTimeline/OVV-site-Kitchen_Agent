@@ -603,6 +603,20 @@ const Walmart = {
   }
 };
 
+// --- Shelf life: shared category -> typical days table ---
+// Every add-to-pantry path (barcode, photo, receipt, bulk scan) uses this
+// instead of a hardcoded 14 days. AI-provided expiry dates always win.
+const ShelfLife = {
+  DAYS: { produce: 7, meat: 4, dairy: 14, grain: 365, spice: 730, condiment: 365,
+          canned: 730, frozen: 180, beverage: 180, snack: 90, bakery: 6, household: 3650, other: 30 },
+  days(category){
+    const d = this.DAYS[String(category || 'other').toLowerCase()];
+    return typeof d === 'number' ? d : 30;
+  },
+  expiresAt(category){ return new Date(Date.now() + this.days(category) * 86400000).toISOString(); },
+};
+window.KA_ShelfLife = ShelfLife;
+
 // --- Qty: ingredient quantity parser + aggregator ---
 // Turns "1 1/2 cups flour", "600g (21oz) chicken", "2-3 cloves garlic" into
 // structured amounts, aggregates them across a week of recipes, subtracts
@@ -2063,6 +2077,7 @@ function App({data: initialData}){
             case 'pickup':       return K.SchedulePickup ? <K.SchedulePickup/> : <LoadingPlaceholder/>;
             case 'pantry':       return K.Pantry ? <K.Pantry/> : <LoadingPlaceholder/>;
             case 'scanItem':     return K.ScanItem ? <K.ScanItem/> : <LoadingPlaceholder/>;
+            case 'bulkScan':     return K.BulkScan ? <K.BulkScan/> : <LoadingPlaceholder/>;
             case 'scanReceipt':  return K.ScanReceipt ? <K.ScanReceipt/> : <LoadingPlaceholder/>;
             case 'orders':       return K.Orders ? <K.Orders/> : <LoadingPlaceholder/>;
             case 'leftovers':    return K.Leftovers ? <K.Leftovers/> : <LoadingPlaceholder/>;
@@ -2229,7 +2244,7 @@ function Shell({children, banner}){
   const active = {
     dashboard:'dashboard', plan:'plan', recipes:'recipes', recipe:'recipes', cook:'recipes',
     shop:'shop', pickup:'shop', orders:'orders', pantry:'pantry',
-    scanItem:'pantry', scanReceipt:'pantry', settings:'settings',
+    scanItem:'pantry', scanReceipt:'pantry', bulkScan:'pantry', settings:'settings',
     leftovers:'leftovers', cookhistory:'cookhistory', reminders:'reminders',
   }[view] || view;
   return (
@@ -3007,6 +3022,7 @@ function Dashboard(){
       <Section title="Quick actions">
         <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
           <QuickAction icon="scan"    label="Scan barcode" onClick={()=>go('scanItem')}/>
+          <QuickAction icon="camera"  label="Bulk scan" onClick={()=>go('bulkScan')}/>
           <QuickAction icon="receipt" label="Scan receipt" onClick={()=>go('scanReceipt')}/>
           <QuickAction icon="spark"   label="Auto-plan week" onClick={()=>go('plan')}/>
           <QuickAction icon="cart"    label="Shop & save"  onClick={()=>go('shop')}/>
@@ -6938,6 +6954,9 @@ function Pantry(){
         <Button variant="outline" onClick={()=>go('scanReceipt')} className="justify-center px-2 md:px-4">
           <Icon name="receipt" cls="w-4 h-4"/><span className="hidden sm:inline">Receipt</span>
         </Button>
+        <Button variant="outline" onClick={()=>go('bulkScan')} className="justify-center px-2 md:px-4">
+          <Icon name="camera" cls="w-4 h-4"/><span className="hidden sm:inline">Bulk scan</span>
+        </Button>
         <Button onClick={()=>setShowAdd(true)} className="justify-center px-2 md:px-4">
           <Icon name="plus" cls="w-4 h-4"/>Add
         </Button>
@@ -7971,6 +7990,224 @@ function NotFoundFallback({ barcode, onSave, onSwitchPhoto }) {
   );
 }
 
+
+/* =============== BULK SCAN — photograph everything, approve once =============== */
+// The fast way to onboard a whole pantry: pick/take up to 30 photos, the server
+// scans them in parallel batches of 10 (Haiku -> Sonnet fallback), then one
+// bulk-editable review table -> "Add all to pantry".
+const BULK_CATS = ['produce','meat','dairy','grain','spice','condiment','canned','frozen','beverage','snack','bakery','household','other'];
+
+function BulkScan(){
+  const { data, state, setKey, go, notify } = useApp();
+  const { ingredients } = data;
+  const [rows, setRows] = useState([]); // {id, file, url, status, result fields...}
+  const [scanning, setScanning] = useState(false);
+  const [progress, setProgress] = useState({ done: 0, total: 0 });
+  const inputRef = useRef(null);
+  const cameraRef = useRef(null);
+
+  const addFiles = (fileList) => {
+    const files = Array.from(fileList || []).filter(f => f && f.type && f.type.startsWith('image/'));
+    if (!files.length) return;
+    const next = files.slice(0, 30 - rows.length).map(f => ({
+      id: crypto.randomUUID(),
+      file: f,
+      url: URL.createObjectURL(f),
+      status: 'pending',
+      include: true,
+      name: '', brand: '', category: 'other', qty: 1, unit: 'each',
+      exp_days: 30, exp_date: null, confidence: 0, low: false, is_non_food: false,
+    }));
+    setRows(r => [...r, ...next]);
+  };
+
+  const setRow = (id, patch) => setRows(rs => rs.map(r => r.id === id ? { ...r, ...patch } : r));
+  const removeRow = (id) => setRows(rs => rs.filter(r => r.id !== id));
+
+  const matchCanonical = (name) => {
+    const lower = (name || '').toLowerCase();
+    let best = null;
+    for (const ing of ingredients) {
+      const n = ing.name.toLowerCase();
+      if ((lower.includes(n) || n === lower) && (!best || n.length > best.name.length)) best = ing;
+    }
+    return best;
+  };
+
+  const scanAll = async () => {
+    const pending = rows.filter(r => r.status === 'pending' || r.status === 'error');
+    if (!pending.length) return;
+    if (!Auth.isSignedIn()) { notify('Sign in to use AI scanning', 'error'); return; }
+    setScanning(true);
+    setProgress({ done: 0, total: pending.length });
+    const canonicalNames = ingredients.slice(0, 250).map(i => i.name);
+    try {
+      for (let i = 0; i < pending.length; i += 10) {
+        const batch = pending.slice(i, i + 10);
+        batch.forEach(r => setRow(r.id, { status: 'scanning' }));
+        const images = [];
+        for (let k = 0; k < batch.length; k++) {
+          const block = await Claude.fileToImageBlock(batch[k].file);
+          images.push({ base64: block.source.data, mimeType: block.source.media_type, index: k });
+        }
+        let results = [];
+        try {
+          const res = await KA_api('pantry', { images, canonicalNames });
+          results = res.results || [];
+        } catch (e) {
+          batch.forEach(r => setRow(r.id, { status: 'error', error: e.message }));
+          setProgress(p => ({ ...p, done: p.done + batch.length }));
+          continue;
+        }
+        results.forEach((out, k) => {
+          const row = batch[k];
+          if (!row) return;
+          const matched = matchCanonical(out.item_name);
+          const expDays = (typeof out.default_expiry_days === 'number' && out.default_expiry_days > 0)
+            ? out.default_expiry_days
+            : ShelfLife.days(out.category);
+          setRow(row.id, {
+            status: 'done',
+            name: (matched && matched.name) || out.item_name || 'Unknown item',
+            brand: out.brand || '',
+            category: out.category || 'other',
+            unit: (matched && matched.default_unit) || 'each',
+            matched_ingredient_id: matched ? matched.id : '',
+            exp_days: expDays,
+            exp_date: out.exp_date && /^\d{4}-\d{2}-\d{2}/.test(String(out.exp_date)) ? out.exp_date : null,
+            confidence: Number(out.confidence) || 0,
+            low: !!out.low_confidence,
+            is_non_food: out.is_food === false || out.category === 'household',
+            volume: out.total_volume || '',
+          });
+        });
+        setProgress(p => ({ ...p, done: p.done + batch.length }));
+      }
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const addAll = () => {
+    const ready = rows.filter(r => r.include && r.status === 'done' && r.name);
+    if (!ready.length) { notify('Nothing selected to add', 'error'); return; }
+    const newItems = ready.map(r => ({
+      id: crypto.randomUUID(),
+      ingredient_id: r.matched_ingredient_id || ('custom_' + r.name.toLowerCase().replace(/[^\w]+/g, '_').slice(0, 40)),
+      name: r.name,
+      qty: Number(r.qty) || 1,
+      unit: r.unit || 'each',
+      expires_at: r.exp_date ? new Date(r.exp_date).toISOString() : new Date(Date.now() + (Number(r.exp_days) || 30) * 86400000).toISOString(),
+      added_at: new Date().toISOString(),
+      source: 'bulk_scan',
+      brand: r.brand || undefined,
+      location: r.is_non_food ? 'non_food' : 'pantry',
+      is_non_food: !!r.is_non_food,
+    }));
+    setKey('pantry', [...state.pantry, ...newItems]);
+    notify(`Added ${newItems.length} item${newItems.length === 1 ? '' : 's'} to your pantry`, 'success');
+    setRows(rs => rs.filter(r => !(r.include && r.status === 'done' && r.name)));
+    if (rows.length === newItems.length) go('pantry');
+  };
+
+  const doneCount = rows.filter(r => r.status === 'done').length;
+  const included = rows.filter(r => r.include && r.status === 'done').length;
+
+  return (
+    <div className="space-y-6 fade-in max-w-4xl">
+      <div>
+        <h1 className="font-display text-3xl md:text-4xl">Bulk scan</h1>
+        <p className="text-sm text-stone-600 mt-1">Photograph everything on the shelf — AI identifies each item, you approve once.</p>
+      </div>
+
+      <Card>
+        <div className="flex gap-2 flex-wrap">
+          <input ref={inputRef} type="file" accept="image/*" multiple className="hidden" onChange={e => { addFiles(e.target.files); e.target.value=''; }}/>
+          <input ref={cameraRef} type="file" accept="image/*" capture="environment" className="hidden" onChange={e => { addFiles(e.target.files); e.target.value=''; }}/>
+          <Button onClick={() => inputRef.current?.click()} className="min-h-[48px]"><Icon name="plus" cls="w-4 h-4"/>Choose photos</Button>
+          <Button variant="outline" onClick={() => cameraRef.current?.click()} className="min-h-[48px]"><Icon name="camera" cls="w-4 h-4"/>Take photo</Button>
+          {rows.length > 0 && (
+            <Button variant="leaf" onClick={scanAll} disabled={scanning || !rows.some(r => r.status === 'pending' || r.status === 'error')} className="min-h-[48px]">
+              <Icon name="spark" cls="w-4 h-4"/>
+              {scanning ? `Scanning ${progress.done}/${progress.total}…` : `Scan ${rows.filter(r=>r.status==='pending'||r.status==='error').length} photos`}
+            </Button>
+          )}
+        </div>
+        {!Claude.isEnabled() && (
+          <p className="text-[11px] text-amber-700 mt-2">Connect your AI key in Settings → API & prices to enable scanning.</p>
+        )}
+        <p className="text-[11px] text-stone-500 mt-2">Tip: one item per photo works best. Up to 30 photos; they're scanned in parallel batches of 10.</p>
+      </Card>
+
+      {rows.length > 0 && (
+        <Card>
+          <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
+            <div className="text-sm font-medium">{rows.length} photo{rows.length===1?'':'s'} · {doneCount} identified</div>
+            <div className="flex gap-2">
+              <Button variant="outline" onClick={() => setRows(rs => rs.map(r => ({...r, include:true})))} className="text-xs px-3">Select all</Button>
+              <Button variant="outline" onClick={() => setRows(rs => rs.map(r => ({...r, include:false})))} className="text-xs px-3">Select none</Button>
+            </div>
+          </div>
+          <div className="space-y-3">
+            {rows.map(r => (
+              <div key={r.id} className={'flex gap-3 p-3 rounded-xl border ' + (r.low ? 'border-amber-300 bg-amber-50/40' : 'border-stone-200 bg-white')}>
+                <img src={r.url} alt="" className="w-20 h-20 object-cover rounded-lg shrink-0 bg-stone-100"/>
+                <div className="flex-1 min-w-0 space-y-1.5">
+                  {r.status === 'pending' && <div className="text-sm text-stone-500">Waiting to scan…</div>}
+                  {r.status === 'scanning' && <div className="text-sm text-stone-600 flex items-center gap-2"><Icon name="refresh" cls="w-4 h-4 animate-spin"/>Identifying…</div>}
+                  {r.status === 'error' && <div className="text-sm text-red-600">Failed: {r.error} <button className="underline" onClick={()=>setRow(r.id,{status:'pending'})}>retry</button></div>}
+                  {r.status === 'done' && (
+                    <>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <input value={r.name} onChange={e=>setRow(r.id,{name:e.target.value})}
+                          className="flex-1 min-w-[140px] px-2 py-1.5 text-sm border border-stone-300 rounded-lg font-medium"/>
+                        {r.low && <Badge tone="warn">check me</Badge>}
+                        {r.is_non_food && <Badge tone="stone">household</Badge>}
+                      </div>
+                      <div className="flex items-center gap-2 flex-wrap text-xs">
+                        <span className="text-stone-500">Qty</span>
+                        <input type="number" min="0.1" step="0.5" value={r.qty} onChange={e=>setRow(r.id,{qty:e.target.value})}
+                          className="w-16 px-2 py-1 border border-stone-300 rounded-lg"/>
+                        <select value={r.category} onChange={e=>setRow(r.id,{category:e.target.value, exp_days: ShelfLife.days(e.target.value)})}
+                          className="px-2 py-1 border border-stone-300 rounded-lg bg-white">
+                          {BULK_CATS.map(c => <option key={c} value={c}>{c}</option>)}
+                        </select>
+                        <span className="text-stone-500">expires in</span>
+                        <input type="number" min="1" value={r.exp_days} onChange={e=>setRow(r.id,{exp_days:e.target.value, exp_date:null})}
+                          className="w-16 px-2 py-1 border border-stone-300 rounded-lg"/>
+                        <span className="text-stone-500">days{r.exp_date ? ` (label: ${r.exp_date})` : ''}</span>
+                        {r.brand && <span className="text-stone-400">· {r.brand}</span>}
+                      </div>
+                    </>
+                  )}
+                </div>
+                <div className="flex flex-col items-center gap-2 shrink-0">
+                  <input type="checkbox" checked={r.include} onChange={e=>setRow(r.id,{include:e.target.checked})} className="w-5 h-5 accent-brand-500"/>
+                  <button onClick={()=>removeRow(r.id)} className="text-stone-400 hover:text-red-500"><Icon name="trash" cls="w-4 h-4"/></button>
+                </div>
+              </div>
+            ))}
+          </div>
+          {doneCount > 0 && (
+            <div className="mt-4 flex items-center justify-between flex-wrap gap-2">
+              <div className="text-xs text-stone-500">{included} of {doneCount} selected</div>
+              <Button onClick={addAll} disabled={!included} className="min-h-[48px]">
+                <Icon name="check" cls="w-4 h-4"/>Add {included} to pantry
+              </Button>
+            </div>
+          )}
+        </Card>
+      )}
+
+      <div className="flex gap-2">
+        <Button variant="outline" onClick={()=>go('scanItem')}><Icon name="scan" cls="w-4 h-4"/>Single item scan</Button>
+        <Button variant="outline" onClick={()=>go('scanReceipt')}><Icon name="receipt" cls="w-4 h-4"/>Scan a receipt</Button>
+      </div>
+    </div>
+  );
+}
+K.BulkScan = BulkScan;
+
 K.ScanItem = ScanItem;
 </script>
 
@@ -8064,8 +8301,55 @@ function ScanReceipt(){
     return null;
   };
 
+  // Map an AI-extracted receipt item into the review-row shape.
+  const aiItemToRow = (it) => {
+    const lower = (it.clean_name || it.raw_name || '').toLowerCase();
+    let matched = null;
+    for (const ing of ingredients) {
+      const n = ing.name.toLowerCase();
+      if (lower.includes(n) && (!matched || n.length > matched.name.toLowerCase().length)) matched = ing;
+    }
+    return {
+      id: crypto.randomUUID(),
+      raw_name: it.clean_name || it.raw_name || 'Item',
+      receipt_text: it.raw_name || '',
+      price: Number(it.price) || 0,
+      qty: Number(it.qty) > 0 ? Number(it.qty) : 1,
+      unit: it.unit || (matched && matched.default_unit) || 'each',
+      category: it.category || (matched && matched.category) || 'other',
+      matched_ingredient_id: matched ? matched.id : '',
+      matched_ingredient_name: matched ? matched.name : '',
+      include: true,
+    };
+  };
+
+  const AI_STORE_MAP = { walmart:'walmart', aldi:'aldi', publix:'instacart_publix', kroger:'instacart_kroger', sprouts:'sprouts' };
+
   const runOCR = async (f) => {
     setWorking(true); setItems([]); setRawText('');
+    // 1. Claude vision first — reads crumpled/thermal receipts far better than OCR
+    if (Claude.isEnabled()) {
+      try {
+        setProgress({ status: 'AI is reading the receipt…', pct: 30 });
+        const out = await Claude.receiptExtract(f);
+        if (out && Array.isArray(out.items) && out.items.length) {
+          const rows = out.items.map(aiItemToRow);
+          setItems(rows);
+          const guess = String(out.store_guess || '').toLowerCase();
+          const sid = AI_STORE_MAP[guess] || detectStore(guess);
+          if (sid && data.stores.some(st => st.id === sid)) {
+            setStore(sid);
+            notify(`Detected store: ${data.stores.find(st => st.id === sid)?.chain || sid}`, 'info');
+          }
+          notify(`Extracted ${rows.length} items from receipt (AI)`, 'success');
+          setWorking(false); setProgress({status:'idle', pct:0});
+          return;
+        }
+      } catch (e) {
+        console.warn('AI receipt extract failed, falling back to OCR:', e.message);
+      }
+    }
+    // 2. Tesseract OCR fallback
     try {
       const result = await OCR.recognize(f, (m) => {
         if (m.status && m.progress !== undefined) {
@@ -8074,7 +8358,6 @@ function ScanReceipt(){
       });
       const text = result.text || '';
       setRawText(text);
-      // Auto-pick the store from the receipt header if we recognize it
       const detected = detectStore(text);
       if (detected && detected !== store) {
         setStore(detected);
@@ -8114,8 +8397,8 @@ function ScanReceipt(){
         ingredient_id: it.matched_ingredient_id || null,
         name,
         qty: it.qty,
-        unit,
-        expires_at: new Date(Date.now() + 14*86400000).toISOString(),
+        unit: it.unit || unit,
+        expires_at: ShelfLife.expiresAt(it.category || ing?.category),
         added_at: new Date().toISOString(),
         source: 'receipt_scan',
         purchase_price: it.price,
