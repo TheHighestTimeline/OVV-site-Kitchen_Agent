@@ -603,6 +603,175 @@ const Walmart = {
   }
 };
 
+// --- Qty: ingredient quantity parser + aggregator ---
+// Turns "1 1/2 cups flour", "600g (21oz) chicken", "2-3 cloves garlic" into
+// structured amounts, aggregates them across a week of recipes, subtracts
+// pantry stock, and produces shoppable quantities for the Instacart handoff.
+const Qty = (() => {
+  const VOL = { tsp:4.93, teaspoon:4.93, teaspoons:4.93, tbsp:14.79, tablespoon:14.79, tablespoons:14.79,
+    cup:236.6, cups:236.6, floz:29.57, pint:473.2, pints:473.2, quart:946.4, quarts:946.4,
+    gallon:3785, gallons:3785, ml:1, milliliter:1, milliliters:1, l:1000, liter:1000, liters:1000, litre:1000, litres:1000 };
+  const WT = { g:1, gram:1, grams:1, kg:1000, kgs:1000, oz:28.35, ounce:28.35, ounces:28.35, lb:453.6, lbs:453.6, pound:453.6, pounds:453.6 };
+  const COUNT = new Set(['clove','cloves','can','cans','bunch','bunches','head','heads','stalk','stalks','slice','slices',
+    'stick','sticks','package','packages','pack','packs','bottle','bottles','box','boxes','bag','bags','piece','pieces',
+    'ear','ears','sprig','sprigs','egg','eggs','fillet','fillets','breast','breasts','thigh','thighs','jar','jars',
+    'container','containers','large','medium','small','whole','dozen']);
+  const FRAC = { '\u00bc':0.25, '\u00bd':0.5, '\u00be':0.75, '\u2153':1/3, '\u2154':2/3,
+    '\u215b':0.125, '\u215c':0.375, '\u215d':0.625, '\u215e':0.875 };
+  const OPTIONAL_RE = /\b(to taste|for serving|for garnish|as needed|optional|if desired)\b/i;
+
+  function fracToNum(tok){
+    if (FRAC[tok] != null) return FRAC[tok];
+    const m = /^(\d+)\s*\/\s*(\d+)$/.exec(tok);
+    if (m) return (+m[1]) / (+m[2] || 1);
+    const n = parseFloat(tok);
+    return isNaN(n) ? null : n;
+  }
+
+  // Parse the leading quantity: "1", "1.5", "1 1/2", "1/2", "1\u00bd", "2-3", "2 to 3"
+  function parseLeadingQty(str){
+    let rest = str.trim();
+    const numTok = '(?:\\d+\\s*\\/\\s*\\d+|\\d+(?:\\.\\d+)?|[\u00bc\u00bd\u00be\u2153\u2154\u215b\u215c\u215d\u215e])';
+    const re = new RegExp('^(' + numTok + ')(?:\\s*(?:-|\u2013|to)\\s*(' + numTok + '))?(?:\\s+(' + numTok + '))?\\s*');
+    const m = re.exec(rest);
+    if (!m) return { qty: null, rest };
+    let qty = fracToNum(m[1]);
+    if (m[2]) { // range: use the upper bound so nobody comes up short
+      const hi = fracToNum(m[2]);
+      if (hi != null) qty = Math.max(qty || 0, hi);
+    } else if (m[3]) { // mixed number "1 1/2"
+      const add = fracToNum(m[3]);
+      if (add != null && add < 1) qty = (qty || 0) + add;
+    }
+    rest = rest.slice(m[0].length);
+    return { qty, rest };
+  }
+
+  function normUnit(tok){
+    if (!tok) return null;
+    let u = tok.toLowerCase().replace(/\.$/, '');
+    if (u === 'fl' ) return 'fl'; // handled as two-token "fl oz"
+    if (u === 'c') return 'cup';
+    if (u === 't') return 'tsp';
+    if (u === 'T') return 'tbsp';
+    return u;
+  }
+
+  // Main line parser. Returns:
+  // { raw, qty, unit, kind: 'wt'|'vol'|'count'|'unknown', g, ml, count, countUnit, item, optional }
+  function parseLine(raw){
+    const out = { raw, qty: null, unit: '', kind: 'unknown', g: 0, ml: 0, count: 0, countUnit: '', item: '', optional: false };
+    if (!raw || typeof raw !== 'string') return out;
+    let str = raw.replace(/\s+/g, ' ').trim();
+    out.optional = OPTIONAL_RE.test(str);
+
+    // Attached metric like "600g" / "400ml" -> add a space
+    str = str.replace(/(\d)(g|kg|ml|l|oz|lb|lbs)\b/gi, '$1 $2');
+
+    const lead = parseLeadingQty(str);
+    let qty = lead.qty;
+    let rest = lead.rest;
+
+    // Grab candidate unit token(s)
+    let unit = null, unitLen = 0;
+    const two = /^(fl)\s+(oz|ounce|ounces)\b/i.exec(rest);
+    if (two) { unit = 'floz'; unitLen = two[0].length; }
+    else {
+      const one = /^([A-Za-z\.]+)\b/.exec(rest);
+      if (one) {
+        const u = normUnit(one[1]);
+        if (VOL[u] != null || WT[u] != null || COUNT.has(u)) { unit = u; unitLen = one[0].length; }
+      }
+    }
+    let item = rest.slice(unitLen).replace(/^\s*(?:of\s+)?/i, '').trim();
+    // Drop parentheticals + trailing prep notes for the item name
+    item = item.replace(/\([^)]*\)/g, ' ').replace(/[,(].*$/, '').replace(/\s+/g, ' ').trim();
+    out.item = item || rest.replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim() || raw.trim();
+    out.qty = qty != null ? qty : 1;
+    out.unit = unit || '';
+
+    if (unit && WT[unit] != null) { out.kind = 'wt'; out.g = out.qty * WT[unit]; }
+    else if (unit && VOL[unit] != null) { out.kind = 'vol'; out.ml = out.qty * VOL[unit]; }
+    else if (unit && COUNT.has(unit)) {
+      out.kind = 'count';
+      out.count = unit === 'dozen' ? out.qty * 12 : out.qty;
+      out.countUnit = unit === 'dozen' ? '' : unit.replace(/s$/, '');
+    } else {
+      out.kind = qty != null ? 'count' : 'unknown';
+      out.count = out.qty;
+    }
+
+    // Parenthetical metric equivalent ("2 chicken breasts (about 500g)") —
+    // only used when the primary parse didn't already yield a weight/volume.
+    if (out.g < 1 && out.ml < 1) {
+      const paren = /\((?:about |approx\.? |~)?(\d+(?:\.\d+)?)\s*(g|kg|ml|l|oz|lb|lbs)\s*\)/i.exec(raw);
+      if (paren) {
+        const v = parseFloat(paren[1]);
+        const u = normUnit(paren[2]);
+        if (WT[u] != null) out.g = v * WT[u];
+        else if (VOL[u] != null) out.ml = v * VOL[u];
+      }
+    }
+    return out;
+  }
+
+  // Aggregate parsed lines (already scaled). Buckets are additive.
+  function newAgg(){ return { g: 0, ml: 0, count: 0, countUnit: '', lines: [], allOptional: true }; }
+  function addTo(agg, parsed, mult){
+    mult = mult || 1;
+    agg.g += (parsed.g || 0) * mult;
+    agg.ml += (parsed.ml || 0) * mult;
+    if (parsed.kind === 'count' && !parsed.g && !parsed.ml) {
+      agg.count += (parsed.count || 0) * mult;
+      if (parsed.countUnit && !agg.countUnit) agg.countUnit = parsed.countUnit;
+    }
+    if (!parsed.optional) agg.allOptional = false;
+    if (agg.lines.length < 6) agg.lines.push(parsed.raw);
+    return agg;
+  }
+
+  // Subtract pantry stock. Only subtracts kind-compatible amounts.
+  function subtractPantry(agg, pantryQty, pantryUnit){
+    const u = normUnit(String(pantryUnit || 'each').toLowerCase());
+    const q = Number(pantryQty) || 0;
+    if (q <= 0) return { subtracted: false };
+    if (WT[u] != null && agg.g > 0) { agg.g = Math.max(0, agg.g - q * WT[u]); return { subtracted: true }; }
+    if (VOL[u] != null && agg.ml > 0) { agg.ml = Math.max(0, agg.ml - q * VOL[u]); return { subtracted: true }; }
+    if ((u === 'each' || u === 'unit' || COUNT.has(u)) && agg.count > 0) { agg.count = Math.max(0, agg.count - q); return { subtracted: true }; }
+    return { subtracted: false }; // incomparable units - leave the need as-is
+  }
+
+  function isEmpty(agg){ return agg.g < 1 && agg.ml < 1 && agg.count < 0.01; }
+
+  const round2 = (n) => Math.round(n * 100) / 100;
+  const round1 = (n) => Math.round(n * 10) / 10;
+
+  // Human display, e.g. "1.5 lb", "2 cups", "3 cans", "2 lb + 1 can"
+  function display(agg){
+    const parts = [];
+    if (agg.g >= 1) parts.push(agg.g >= 227 ? round2(agg.g / 453.6) + ' lb' : round1(agg.g / 28.35) + ' oz');
+    if (agg.ml >= 1) parts.push(agg.ml >= 59 ? round1(agg.ml / 236.6) + ' cup' + (agg.ml / 236.6 >= 1.05 ? 's' : '') : round1(agg.ml / 14.79) + ' tbsp');
+    if (agg.count >= 0.01) parts.push(Math.ceil(agg.count) + (agg.countUnit ? ' ' + agg.countUnit + (Math.ceil(agg.count) > 1 ? 's' : '') : ''));
+    return parts.join(' + ');
+  }
+
+  // Instacart-shoppable quantity: pick the dominant bucket.
+  function shoppable(agg){
+    if (agg.g >= 1) {
+      const lb = agg.g / 453.6;
+      return lb >= 0.24 ? { qty: Math.max(0.25, round2(lb)), unit: 'lb' } : { qty: Math.max(1, Math.ceil(agg.g / 28.35)), unit: 'oz' };
+    }
+    if (agg.ml >= 1) {
+      const cups = agg.ml / 236.6;
+      return cups >= 0.24 ? { qty: Math.max(0.25, round2(cups)), unit: 'cup' } : { qty: Math.max(1, Math.ceil(agg.ml / 29.57)), unit: 'fl oz' };
+    }
+    return { qty: Math.max(1, Math.ceil(agg.count || 1)), unit: 'each' };
+  }
+
+  return { parseLine, newAgg, addTo, subtractPantry, isEmpty, display, shoppable };
+})();
+window.KA_Qty = Qty;
+
 // --- Open Food Facts ---
 // Free API, 100 req/min. We cache responses aggressively.
 const OpenFoodFacts = {
@@ -5231,36 +5400,97 @@ function ShoppingList(){
   }, [state.plan, recipesById]);
 
   const cart = useMemo(() => {
-    const bucket = {}; // ingredient_id -> qty
-    const sources = {}; // ingredient_id -> Set of recipe names
-    // New plan shape: { date: { breakfast:id, lunch:id, dinner:id, snack:id } }
+    // v17 QUANTITY ENGINE:
+    // Parse every ingredient line of every planned recipe into real amounts,
+    // aggregate across the week, subtract what's already in the pantry, and
+    // keep a "uses" count for the price optimizer (uses ≈ old qty semantics).
+    const agg = {};      // key -> Qty aggregate
+    const uses = {};     // key -> number of recipe-uses (drives pack pricing)
+    const sources = {};  // key -> Set of recipe names
+    const names = {};    // key -> display name
+    const haveSome = {}; // key -> pantry had it but units weren't comparable
+
+    const keyFor = (parsed, r) => {
+      // Prefer a canonical ingredient the line mentions; else a custom key.
+      const line = (parsed.raw || '').toLowerCase();
+      const itemLower = (parsed.item || '').toLowerCase();
+      const candidates = (r && r.canonical_ingredients && r.canonical_ingredients.length)
+        ? r.canonical_ingredients.map(cid => ingById[cid]).filter(Boolean)
+        : ingredients;
+      let best = null;
+      for (const ing of candidates) {
+        const n = ing.name.toLowerCase();
+        if (line.includes(n) || itemLower.includes(n) || n.includes(itemLower && itemLower.length > 3 ? itemLower : '\u0000')) {
+          if (!best || n.length > best.name.length) best = ing; // longest name wins ("chicken breast" over "chicken")
+        }
+      }
+      if (best) return { key: best.id, name: best.name, canonical: best };
+      const slug = (parsed.item || 'item').toLowerCase().replace(/[^\w]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 40) || 'item';
+      return { key: 'custom_' + slug, name: parsed.item || 'Item', canonical: null };
+    };
+
+    const addLine = (rawLine, r, mult, recipeName) => {
+      const parsed = Qty.parseLine(rawLine);
+      if (parsed.optional && parsed.kind === 'unknown') return; // "salt to taste" etc.
+      const { key, name } = keyFor(parsed, r);
+      if (!agg[key]) { agg[key] = Qty.newAgg(); uses[key] = 0; sources[key] = new Set(); names[key] = name; }
+      Qty.addTo(agg[key], parsed, mult);
+      uses[key] += mult;
+      if (recipeName) sources[key].add(recipeName + (mult > 1 ? ` \u00d7${mult}` : ''));
+    };
+
+    // 1. Planned recipes
     Object.values(state.plan || {}).forEach(day => {
       Object.entries(day || {}).forEach(([slot, rid]) => {
         const r = recipesById[rid];
         if (!r) return;
-        // Meal-prep multiplier applies only to lunches that match the detected repeat
         const mult = (slot === 'lunch' && mealPrepInfo && rid === mealPrepInfo.recipeId)
           ? mealPrepInfo.multiplier : 1;
-        (r.canonical_ingredients || []).forEach(cid => {
-          if (pantryIds.has(cid)) return;
-          bucket[cid] = (bucket[cid] || 0) + mult;
-          if (!sources[cid]) sources[cid] = new Set();
-          sources[cid].add(r.name + (mult>1?` ×${mult}`:''));
-        });
+        const lines = Array.isArray(r.ingredients) ? r.ingredients : [];
+        if (lines.length) {
+          lines.forEach(line => addLine(typeof line === 'string' ? line : (line && line.name) || '', r, mult, r.name));
+        } else {
+          // No ingredient lines (rare) — fall back to canonical list, 1 use each
+          (r.canonical_ingredients || []).forEach(cid => {
+            const ing = ingById[cid];
+            if (!ing) return;
+            addLine('1 ' + ing.name, r, mult, r.name);
+          });
+        }
       });
     });
-    // From extras
+
+    // 2. User extras (manual additions / qty overrides)
     state.shoppingExtras.forEach(x => {
-      bucket[x.ingredient_id] = (bucket[x.ingredient_id] || 0) + (x.qty || 1);
+      const key = x.ingredient_id;
+      if (!key) return;
+      const ing = ingById[key];
+      const name = ing ? ing.name : (x.name || key.replace(/^custom_/, '').replace(/_/g, ' '));
+      if (!agg[key]) { agg[key] = Qty.newAgg(); uses[key] = 0; sources[key] = new Set(); names[key] = name; }
+      agg[key].count += (x.qty || 1);
+      agg[key].allOptional = false;
+      uses[key] += (x.qty || 1);
       if (x.source_recipe) {
         const r = recipesById[x.source_recipe];
-        if (r) {
-          if (!sources[x.ingredient_id]) sources[x.ingredient_id] = new Set();
-          sources[x.ingredient_id].add(r.name);
-        }
+        if (r) sources[key].add(r.name);
       }
     });
-    // v16: heuristic aisle/category for Claude-generated items (no canonical match)
+
+    // 3. Subtract pantry stock (kind-aware; incomparable units keep the item, tagged "have some")
+    const livePantry = state.pantry.filter(p => p && p.qty > 0 && (p.location || 'pantry') !== 'non_food');
+    Object.keys(agg).forEach(key => {
+      const matches = livePantry.filter(p => p.ingredient_id === key ||
+        (names[key] && p.name && p.name.toLowerCase() === names[key].toLowerCase()));
+      let any = false;
+      matches.forEach(p => {
+        const r = Qty.subtractPantry(agg[key], p.qty, p.unit);
+        any = any || r.subtracted;
+      });
+      if (matches.length && !any) haveSome[key] = true;
+      if (matches.length && any && !Qty.isEmpty(agg[key])) haveSome[key] = true;
+    });
+
+    // v16: heuristic aisle/category for items without a canonical match
     const guessCategory = (name) => {
       const n = (name || '').toLowerCase();
       if (/\b(chicken|beef|pork|turkey|bacon|sausage|ham|steak|ground|fish|salmon|shrimp|tuna|tofu)\b/.test(n)) return 'protein';
@@ -5270,31 +5500,40 @@ function ShoppingList(){
       if (/\b(onion|garlic|tomato|potato|carrot|celery|pepper|cucumber|lettuce|spinach|broccoli|cauliflower|zucchini|squash|mushroom|avocado|cilantro|parsley|basil|ginger)\b/.test(n)) return 'produce';
       if (/\b(bread|rice|pasta|flour|cereal|tortilla|oats|quinoa|noodle|spaghetti)\b/.test(n)) return 'grain';
       if (/\b(oil|vinegar|sauce|salsa|ketchup|mayo|mustard|soy|sriracha|honey|syrup|broth|stock)\b/.test(n)) return 'condiment';
-      if (/\b(salt|pepper|paprika|cumin|oregano|basil|powder|spice|seasoning|garlic powder|onion powder)\b/.test(n)) return 'spice';
+      if (/\b(salt|pepper|paprika|cumin|oregano|basil|powder|spice|seasoning)\b/.test(n)) return 'spice';
       if (/\b(beans|chickpeas|lentil|peas|corn|tomato sauce|paste|coconut milk)\b/.test(n)) return 'canned';
       if (/\b(frozen|ice cream|popsicle)\b/.test(n)) return 'frozen';
       if (/\b(soda|juice|water|coffee|tea|beer|wine)\b/.test(n)) return 'beverage';
       return 'other';
     };
-    const items = Object.entries(bucket).map(([ingredient_id, qty]) => {
-      // Look up extras entry to get its display name + cost for Claude items
-      const extra = state.shoppingExtras.find(x => x.ingredient_id === ingredient_id);
-      const canonical = ingById[ingredient_id];
-      const name = canonical?.name || extra?.name || ingredient_id.replace(/^claude_ing_/,'').replace(/_+$/,'').replace(/_/g,' ').replace(/\b\w/g,ch=>ch.toUpperCase());
-      const cat = canonical?.category || guessCategory(name);
+
+    const items = Object.keys(agg).map(key => {
+      const a = agg[key];
+      if (Qty.isEmpty(a)) return null; // fully covered by pantry
+      const canonical = ingById[key];
+      const extra = state.shoppingExtras.find(x => x.ingredient_id === key);
+      const name = names[key] || (canonical && canonical.name) || key.replace(/^(custom_|claude_ing_)/, '').replace(/_/g, ' ').replace(/\b\w/g, ch => ch.toUpperCase());
+      const cat = (canonical && canonical.category) || guessCategory(name);
+      const shop = Qty.shoppable(a);
       return {
-        ingredient_id, qty,
+        ingredient_id: key,
+        qty: Math.max(1, Math.round(uses[key] || 1)),          // recipe-uses (price optimizer)
+        measured: a,
+        displayAmount: Qty.display(a),
+        shopQty: shop.qty,
+        shopUnit: shop.unit,
+        haveSome: !!haveSome[key],
         name,
-        emoji: canonical?.emoji || (cat === 'protein' ? '🍗' : cat === 'produce' ? '🥬' : cat === 'dairy' ? '🥛' : cat === 'grain' ? '🍚' : cat === 'condiment' ? '🫙' : cat === 'spice' ? '🧂' : cat === 'canned' ? '🥫' : cat === 'frozen' ? '🧊' : cat === 'beverage' ? '🥤' : '🛒'),
-        unit: canonical?.default_unit || 'each',
-        sources: Array.from(sources[ingredient_id] || []),
+        emoji: (canonical && canonical.emoji) || (cat === 'protein' ? '\ud83c\udf57' : cat === 'produce' ? '\ud83e\udd6c' : cat === 'dairy' ? '\ud83e\udd5b' : cat === 'grain' ? '\ud83c\udf5a' : cat === 'condiment' ? '\ud83e\uded9' : cat === 'spice' ? '\ud83e\uddc2' : cat === 'canned' ? '\ud83e\udd6b' : cat === 'frozen' ? '\ud83e\uddca' : cat === 'beverage' ? '\ud83e\udd64' : '\ud83d\uded2'),
+        unit: (canonical && canonical.default_unit) || shop.unit,
+        sources: Array.from(sources[key] || []),
         category: cat,
-        est_cost: extra?.est_cost || 0,
+        est_cost: (extra && extra.est_cost) || 0,
         isClaudeItem: !canonical,
       };
-    });
+    }).filter(Boolean);
     return items;
-  }, [state.plan, state.shoppingExtras, recipesById, pantryIds, ingById, mealPrepInfo]);
+  }, [state.plan, state.shoppingExtras, state.pantry, recipesById, ingredients, ingById, mealPrepInfo]);
 
   // Total meals planned
   const mealsPlanned = useMemo(() => {
@@ -5362,24 +5601,32 @@ function ShoppingList(){
     setKey('shoppingExtras', []);
   };
 
+  const instacartPayload = (items) => items.map(c => ({
+    name: c.name,
+    qty: c.shopQty || c.qty || 1,
+    unit: c.shopUnit || 'each',
+    display: (c.displayAmount ? c.displayAmount + ' ' : '') + c.name,
+  }));
+
   const openInInstacart = async (retailer_key) => {
     setBusyStore('instacart:'+retailer_key);
     try {
-      // Build ingredients payload
-      const ings = cart.map(c => ({ name: c.name, display: `${c.qty} ${c.unit} ${c.name}` }));
-      const res = await Instacart.createRecipeLink({
+      const res = await KA_api('instacart', {
         title: `Kitchen Agent · ${cart.length} items`,
-        ingredients: ings,
-        retailer_key,
+        items: instacartPayload(cart),
+        retailer: retailer_key,
       });
-      if (res.fallback) {
-        notify(`Opening Instacart search (no API key — add one in Settings for rich recipe links)`, 'info');
+      if (res.provider === 'fallback') {
+        // No server-side Instacart key: open the storefront + show the copyable list
+        setShowExport(true);
+        notify('Instacart isn\'t configured on the server yet — here\'s your list to copy, and the storefront is opening.', 'info');
+      } else {
+        notify(`Instacart list created (${res.item_count} items with quantities) — pick your store & checkout`, 'success');
       }
       window.open(res.url, '_blank');
-      // Record as an order
       saveOrder('instacart:'+retailer_key, cart, opt.singleStoreTotals[storeIdFor(retailer_key)] || opt.splitTotal);
     } catch (e) {
-      notify('Couldn\'t open Instacart link: '+e.message, 'error');
+      notify('Couldn\'t create the Instacart list: '+e.message, 'error');
     } finally {
       setBusyStore(null);
     }
@@ -5411,17 +5658,16 @@ function ShoppingList(){
   const openInInstacartSubset = async (retailer_key, items, storeId, total) => {
     setBusyStore('instacart:'+retailer_key);
     try {
-      const ings = items.map(c => ({ name: c.name, display: `${c.qty} ${c.unit} ${c.name}` }));
-      const res = await Instacart.createRecipeLink({
+      const res = await KA_api('instacart', {
         title: `Kitchen Agent · ${items.length} items (best at ${retailer_key})`,
-        ingredients: ings,
-        retailer_key,
+        items: instacartPayload(items),
+        retailer: retailer_key,
       });
-      if (res.fallback) notify(`Opening Instacart search for ${retailer_key} (add an API key in Settings for persistent links)`, 'info');
+      if (res.provider === 'fallback') { setShowExport(true); notify('Instacart isn\'t configured server-side yet — use the copyable list; storefront opening.', 'info'); }
       window.open(res.url, '_blank');
       saveOrder(storeId, items, total);
     } catch (e) {
-      notify('Couldn\'t open Instacart link: '+e.message, 'error');
+      notify('Couldn\'t create the Instacart list: '+e.message, 'error');
     } finally {
       setBusyStore(null);
     }
@@ -5648,7 +5894,8 @@ function ShoppingList(){
                   <div className="flex-1 min-w-0">
                     <div className="font-medium text-sm truncate">
                       {c.name}
-                      {inPantry(c) && <span className="ml-1.5 text-[10px] px-1.5 py-0.5 bg-leaf-100 text-leaf-700 rounded-full">have</span>}
+                      {c.displayAmount && <span className="ml-1.5 text-[11px] font-semibold text-brand-700">{c.displayAmount}</span>}
+                      {(c.haveSome || inPantry(c)) && <span className="ml-1.5 text-[10px] px-1.5 py-0.5 bg-leaf-100 text-leaf-700 rounded-full">{c.haveSome ? 'have some' : 'have'}</span>}
                     </div>
                     {/* Pack-aware price line + tap-to-edit affordance */}
                     {best ? (
@@ -5712,7 +5959,11 @@ function ShoppingList(){
               <div className="col-span-12 md:col-span-4 flex items-center gap-2">
                 <span className="text-lg">{c.emoji}</span>
                 <div>
-                  <div className="font-medium">{c.name}</div>
+                  <div className="font-medium">
+                    {c.name}
+                    {c.displayAmount && <span className="ml-1.5 text-[11px] font-semibold text-brand-700">{c.displayAmount}</span>}
+                    {c.haveSome && <span className="ml-1.5 text-[10px] px-1.5 py-0.5 bg-leaf-100 text-leaf-700 rounded-full">have some</span>}
+                  </div>
                   {c.sources.length > 0 && <div className="text-xs text-stone-500 line-clamp-1">for {c.sources.slice(0,2).join(', ')}{c.sources.length>2?` +${c.sources.length-2}`:''}</div>}
                 </div>
               </div>
@@ -5812,7 +6063,7 @@ function ShoppingList(){
         <div className="flex items-start gap-3">
           <Icon name="info" cls="w-5 h-5 text-brand-600 shrink-0 mt-0.5"/>
           <div className="text-sm">
-            <strong>How checkout works:</strong> Walmart opens a <em>pre-filled</em> cart on walmart.com ready for pickup scheduling. Instacart links open a pre-built shopping page with your items — you pick your retailer (Aldi / Sprouts / Publix / Kroger) and pickup/delivery time at their checkout. Add an Instacart API key in <button className="underline text-brand-600" onClick={()=>go('settings')}>Settings</button> for persistent recipe URLs that stay live for 30 days.
+            <strong>How checkout works:</strong> "Open in Instacart" builds a pre-filled shopping page with your items <em>in real quantities</em> — you pick your retailer (Aldi / Sprouts / Publix / Kroger), review the cart, and choose pickup or delivery at Instacart checkout. Walmart opens a search-prefilled page on walmart.com. Nothing is purchased automatically — you always review and pay at the retailer.
           </div>
         </div>
       </Card>
