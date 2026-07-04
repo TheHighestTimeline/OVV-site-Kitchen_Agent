@@ -1,51 +1,50 @@
 // Kitchen Agent — Pantry Vision Scanner (Netlify Function)
-// Haiku primary → Sonnet fallback if confidence < 0.85
-// Supports single and batch (up to 10) images
+// Batch identification for bulk pantry onboarding.
+// Haiku primary -> Sonnet fallback if confidence < threshold.
+// Auth: Clerk session required; runs on the user's own Anthropic key.
 //
 // POST {
-//   images: [{ base64: "...", mimeType: "image/jpeg", index: 0 }],
-//   threshold?: 0.85
+//   images: [{ base64, mimeType, index }],   // up to 10
+//   threshold?: 0.85,
+//   canonicalNames?: ["Chicken Breast", ...] // optional, improves matching
 // }
 // Returns { results: [PantryItem, ...] }
 
-const CORS_HEADERS = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'Content-Type',
-  'Access-Control-Allow-Methods': 'POST, OPTIONS',
-};
+const { MODELS, json, readBody, secured } = require('./_lib/http');
+const { resolveAnthropicKey } = require('./_lib/users');
 
-const HAIKU_MODEL = 'claude-3-5-haiku-20241022';
-const SONNET_MODEL = 'claude-3-5-sonnet-20241022';
 const DEFAULT_THRESHOLD = 0.85;
 const MAX_BATCH = 10;
 const ANTHROPIC_API = 'https://api.anthropic.com/v1/messages';
 
-const VISION_PROMPT = `Analyze this grocery/pantry item image and return ONLY a JSON object. No markdown, no explanation.
+const visionPrompt = (canonicalNames) => `Analyze this grocery/pantry item image and return ONLY a JSON object. No markdown, no explanation.
 
 Required JSON schema:
 {
   "item_name": "<brand and product name, e.g. Hunts Diced Tomatoes>",
-  "total_volume": "<size on label, e.g. 14.5 oz>",
+  "brand": "<brand name or empty string>",
+  "category": "produce | meat | dairy | grain | spice | condiment | canned | frozen | beverage | snack | bakery | household | other",
+  "is_food": true|false,
+  "total_volume": "<size on label, e.g. 14.5 oz, or empty>",
   "estimated_qty_percent": <integer 0-100, 100 = sealed/full, 0 = empty>,
-  "exp_date": "<YYYY-MM-DD from label, or estimated from category shelf life if not visible>",
+  "exp_date": "<YYYY-MM-DD from label if visible, else null>",
+  "default_expiry_days": <integer, typical shelf life from today for this category if no date visible>,
   "confidence": <float 0.0-1.0>
 }
 
 Rules:
 - confidence: 1.0 = clear label with all info. 0.5 = blurry. Below 0.7 = very uncertain.
-- estimated_qty_percent: estimate based on visible fill level, transparency, or assumption for sealed items.
-- exp_date: if not visible, estimate from typical shelf life (canned goods ~2 years, dry pasta ~2 years, sauces ~18 months).
-- Return ONLY the JSON. No other text.`;
+- estimated_qty_percent: estimate from visible fill level; 100 for sealed items.
+- default_expiry_days by category: produce 5-10, dairy 10-21, fresh meat 3-5, bakery 5-7, frozen 180, canned 730, dry goods 365, condiments 365, spices 730, household 3650.
+${canonicalNames ? `- If the item matches one of these names, use that EXACT name for item_name: ${canonicalNames}` : ''}
+- Return ONLY the JSON.`;
 
-// ── Single image API call ────────────────────────────────────────────────────
-
-async function callVision(base64, mimeType, model, apiKey) {
+async function callVision(base64, mimeType, model, apiKey, prompt) {
   const headers = {
     'x-api-key': apiKey,
     'anthropic-version': '2023-06-01',
     'content-type': 'application/json',
   };
-
   const payload = {
     model,
     max_tokens: 512,
@@ -53,154 +52,81 @@ async function callVision(base64, mimeType, model, apiKey) {
       {
         role: 'user',
         content: [
-          {
-            type: 'image',
-            source: { type: 'base64', media_type: mimeType || 'image/jpeg', data: base64 },
-          },
-          { type: 'text', text: VISION_PROMPT },
+          { type: 'image', source: { type: 'base64', media_type: mimeType || 'image/jpeg', data: base64 } },
+          { type: 'text', text: prompt },
         ],
       },
     ],
   };
 
-  // Retry once on 429
   for (let attempt = 0; attempt < 2; attempt++) {
-    const res = await fetch(ANTHROPIC_API, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(payload),
-    });
-
-    if (res.status === 429 && attempt === 0) {
+    const res = await fetch(ANTHROPIC_API, { method: 'POST', headers, body: JSON.stringify(payload) });
+    if ((res.status === 429 || res.status === 529) && attempt === 0) {
       await new Promise((r) => setTimeout(r, 2000));
       continue;
     }
-
-    if (!res.ok) {
-      throw new Error(`Anthropic API ${res.status}: ${await res.text()}`);
-    }
-
+    if (!res.ok) throw new Error(`Anthropic API ${res.status}: ${(await res.text()).slice(0, 200)}`);
     const data = await res.json();
-    let text = data.content?.[0]?.text?.trim() || '{}';
-
-    // Strip accidental markdown fences
-    if (text.startsWith('```')) {
-      text = text.replace(/^```json?\n?/, '').replace(/\n?```$/, '').trim();
-    }
-
-    return JSON.parse(text);
+    let text = (data.content && data.content[0] && data.content[0].text || '{}').trim();
+    if (text.startsWith('```')) text = text.replace(/^```json?\n?/, '').replace(/\n?```$/, '').trim();
+    const m = text.match(/\{[\s\S]*\}/);
+    return JSON.parse(m ? m[0] : text);
   }
-
   throw new Error('Max retries exceeded');
 }
 
-// ── Per-image pipeline: Haiku → optional Sonnet fallback ────────────────────
-
-async function processOne(image, threshold, apiKey) {
+async function processOne(image, threshold, apiKey, prompt) {
   const { base64, mimeType, index } = image;
-  let fallbackUsed = false;
-  let lowConfidence = false;
-
   try {
-    const haikuResult = await callVision(base64, mimeType, HAIKU_MODEL, apiKey);
+    const haikuResult = await callVision(base64, mimeType, MODELS.HAIKU, apiKey, prompt);
     const confidence = parseFloat(haikuResult.confidence || 0);
-
     if (confidence < threshold) {
-      // Try Sonnet
       try {
-        const sonnetResult = await callVision(base64, mimeType, SONNET_MODEL, apiKey);
+        const sonnetResult = await callVision(base64, mimeType, MODELS.SONNET, apiKey, prompt);
         const sonnetConf = parseFloat(sonnetResult.confidence || 0);
-        if (sonnetConf >= threshold) {
-          return {
-            ...sonnetResult,
-            index,
-            fallback_used: true,
-            low_confidence: false,
-            model_used: SONNET_MODEL,
-          };
-        } else {
-          lowConfidence = true;
+        if (sonnetConf >= confidence) {
+          return { ...sonnetResult, index, fallback_used: true, low_confidence: sonnetConf < threshold, model_used: MODELS.SONNET };
         }
-      } catch {
-        lowConfidence = true;
-      }
+      } catch { /* keep haiku result */ }
+      return { ...haikuResult, index, fallback_used: false, low_confidence: true, model_used: MODELS.HAIKU };
     }
-
-    return {
-      ...haikuResult,
-      index,
-      fallback_used: false,
-      low_confidence: lowConfidence,
-      model_used: HAIKU_MODEL,
-    };
+    return { ...haikuResult, index, fallback_used: false, low_confidence: false, model_used: MODELS.HAIKU };
   } catch (e) {
     return {
       index,
       item_name: 'Unknown',
-      total_volume: 'Unknown',
-      estimated_qty_percent: 0,
-      exp_date: 'Unknown',
+      brand: '',
+      category: 'other',
+      is_food: true,
+      total_volume: '',
+      estimated_qty_percent: 100,
+      exp_date: null,
+      default_expiry_days: 14,
       confidence: 0,
       fallback_used: false,
       low_confidence: true,
-      model_used: HAIKU_MODEL,
+      model_used: MODELS.HAIKU,
       error: e.message,
     };
   }
 }
 
-// ── Handler ──────────────────────────────────────────────────────────────────
+exports.handler = secured(async (event, auth) => {
+  const { body, error } = readBody(event);
+  if (error) return error;
 
-exports.handler = async (event) => {
-  if (event.httpMethod === 'OPTIONS') {
-    return { statusCode: 200, headers: CORS_HEADERS, body: '' };
-  }
-
-  const headers = { ...CORS_HEADERS, 'Content-Type': 'application/json' };
-
-  if (event.httpMethod !== 'POST') {
-    return { statusCode: 405, headers, body: JSON.stringify({ error: 'Method Not Allowed' }) };
-  }
-
-  let body;
-  try {
-    body = JSON.parse(event.body || '{}');
-  } catch {
-    return { statusCode: 400, headers, body: JSON.stringify({ error: 'Invalid JSON' }) };
-  }
-
-  const apiKey = process.env.ANTHROPIC_API_KEY;
-  if (!apiKey) {
-    return { statusCode: 500, headers, body: JSON.stringify({ error: 'ANTHROPIC_API_KEY not set' }) };
-  }
-
-  const { images, threshold = DEFAULT_THRESHOLD } = body;
-
+  const { images, threshold = DEFAULT_THRESHOLD, canonicalNames } = body;
   if (!images || !Array.isArray(images) || images.length === 0) {
-    return { statusCode: 400, headers, body: JSON.stringify({ error: 'images array required' }) };
+    return json(event, 400, { error: 'images array required' });
   }
 
-  const batch = images.slice(0, MAX_BATCH).map((img, i) => ({ ...img, index: img.index ?? i }));
+  const { key: apiKey } = await resolveAnthropicKey(auth);
+  const canon = Array.isArray(canonicalNames) ? canonicalNames.slice(0, 250).join(', ') : '';
+  const prompt = visionPrompt(canon);
 
-  try {
-    // Process all images in parallel
-    const results = await Promise.all(
-      batch.map((img) => processOne(img, threshold, apiKey))
-    );
+  const batch = images.slice(0, MAX_BATCH).map((img, i) => ({ ...img, index: img.index != null ? img.index : i }));
+  const results = await Promise.all(batch.map((img) => processOne(img, threshold, apiKey, prompt)));
+  results.sort((a, b) => a.index - b.index);
 
-    // Sort by original index
-    results.sort((a, b) => a.index - b.index);
-
-    return {
-      statusCode: 200,
-      headers,
-      body: JSON.stringify({ results, count: results.length }),
-    };
-  } catch (e) {
-    return {
-      statusCode: 500,
-      headers,
-      body: JSON.stringify({ error: e.message }),
-    };
-  }
-};
+  return json(event, 200, { results, count: results.length });
+});

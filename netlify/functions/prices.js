@@ -1,35 +1,18 @@
 // Kitchen Agent — Real-Time Price Lookup (Netlify Function)
-// Pluggable price-source layer. Returns the best-effort price for an ingredient
-// across whichever retailers the operator has wired keys for. Falls back to the
-// app's seeded estimate when nothing is configured.
+// Pluggable price-source layer. Auth: Clerk session required (these sources
+// spend the operator's API credits, so they are not left open to the internet).
 //
-// SETUP (any combination of these — wire what you want):
+// SETUP (wire any combination):
+//   Kroger Developer API (free): KROGER_CLIENT_ID, KROGER_CLIENT_SECRET, KROGER_LOCATION_ID
+//   SerpAPI (paid):              SERPAPI_KEY
+//   Browserless.io (paid):       BROWSERLESS_API_KEY
 //
-// Kroger Developer API (free tier, ~10k calls/day for one chain):
-//   1. Create a free account at https://developer.kroger.com
-//   2. Create an app with scopes: product.compact
-//   3. In Netlify env: KROGER_CLIENT_ID, KROGER_CLIENT_SECRET, KROGER_LOCATION_ID
-//      (locationId is the specific store id; use Kroger's Locations API to find one near you)
-//
-// Walmart Affiliate API (requires Walmart partnership approval):
-//   - Set WALMART_AFFILIATE_KEY env var.
-//   - Note: most non-partners will not get approved. Don't count on this one.
-//
-// SerpAPI (paid; works without retailer partnership; covers Walmart, Target, Amazon Fresh, etc.):
-//   - https://serpapi.com → $50/mo entry tier → SERPAPI_KEY env var.
-//
-// POST body:  { "ingredient": "chicken breast", "stores": ["kroger","walmart"], "zip": "33602" }
-// Response:   { "results": [{ "store": "kroger", "price": 3.99, "unit": "lb", "label": "Chicken Breast", "source": "kroger_api" }, ...] }
-//
-// All sources are tried in parallel. If none are configured, returns { results: [], configured: false }.
+// POST { "ingredient": "chicken breast", "stores": ["kroger","walmart"], "zip": "33602", "locationId": "..." }
+// Returns { "results": [{ store, price, unit, label, source, on_sale?, url? }], configured }
 
-const CORS_HEADERS = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'Content-Type',
-  'Access-Control-Allow-Methods': 'POST, OPTIONS',
-};
+const { json, readBody, secured } = require('./_lib/http');
 
-// ── Source: Kroger Developer API ─────────────────────────────────────
+// -- Source: Kroger Developer API ------------------------------------
 let krogerToken = { value: null, expires_at: 0 };
 async function krogerGetToken() {
   if (krogerToken.value && krogerToken.expires_at > Date.now()) return krogerToken.value;
@@ -63,12 +46,10 @@ async function lookupKroger(ingredient, locationId) {
   const res = await fetch(url.toString(), { headers: { Authorization: 'Bearer ' + token } });
   if (!res.ok) return null;
   const d = await res.json();
-  const items = d?.data || [];
-  if (!items.length) return null;
-  // Pick the cheapest unit-priced match
+  const items = (d && d.data) || [];
   let best = null;
   for (const it of items) {
-    const p = it?.items?.[0]?.price;
+    const p = it && it.items && it.items[0] && it.items[0].price;
     if (!p) continue;
     const price = p.promo || p.regular;
     if (!price) continue;
@@ -86,30 +67,7 @@ async function lookupKroger(ingredient, locationId) {
   return best;
 }
 
-// ── Source: Walmart Affiliate (basic search) ─────────────────────────
-async function lookupWalmart(ingredient) {
-  const key = process.env.WALMART_AFFILIATE_KEY;
-  if (!key) return null;
-  // Walmart Open API endpoint (only works if you're an approved affiliate).
-  const url = `https://api.walmartlabs.com/v1/search?apiKey=${encodeURIComponent(key)}&query=${encodeURIComponent(ingredient)}&numItems=5`;
-  try {
-    const res = await fetch(url);
-    if (!res.ok) return null;
-    const d = await res.json();
-    const item = (d.items || [])[0];
-    if (!item) return null;
-    return {
-      store: 'walmart',
-      price: item.salePrice || item.msrp,
-      unit: 'each',
-      label: item.name,
-      source: 'walmart_affiliate_api',
-      on_sale: item.salePrice && item.salePrice < (item.msrp || Infinity),
-    };
-  } catch { return null; }
-}
-
-// ── Source: SerpAPI (Walmart shopping search) ────────────────────────
+// -- Source: SerpAPI (Walmart / Google Shopping) ----------------------
 async function lookupSerpapi(ingredient, store) {
   const key = process.env.SERPAPI_KEY;
   if (!key) return null;
@@ -126,7 +84,8 @@ async function lookupSerpapi(ingredient, store) {
     const list = d.organic_results || d.shopping_results || d.products_results || [];
     const first = list[0];
     if (!first) return null;
-    const priceStr = String(first.primary_offer?.offer_price || first.price || '').replace(/[^0-9.]/g, '');
+    const offer = first.primary_offer || {};
+    const priceStr = String(offer.offer_price || first.price || '').replace(/[^0-9.]/g, '');
     const price = parseFloat(priceStr);
     if (!price) return null;
     return {
@@ -140,18 +99,15 @@ async function lookupSerpapi(ingredient, store) {
   } catch { return null; }
 }
 
-// ── Source: Browserless.io (renders real Chrome, extracts price from any retailer) ──
-// Browserless's /content endpoint returns the fully-rendered HTML of any URL.
-// We then run a simple price regex over it. Works for Walmart, Amazon, Target, etc.
+// -- Source: Browserless.io (rendered-page scrape, experimental) ------
 async function lookupBrowserless(ingredient, retailer) {
   const key = process.env.BROWSERLESS_API_KEY;
   if (!key) return null;
-  // Map retailer → search URL
   const searchUrls = {
     walmart: `https://www.walmart.com/search?q=${encodeURIComponent(ingredient)}`,
-    amazon:  `https://www.amazon.com/s?k=${encodeURIComponent(ingredient)}&i=grocery`,
-    target:  `https://www.target.com/s?searchTerm=${encodeURIComponent(ingredient)}`,
-    aldi:    `https://www.aldi.us/en/products/search/?q=${encodeURIComponent(ingredient)}`,
+    amazon: `https://www.amazon.com/s?k=${encodeURIComponent(ingredient)}&i=grocery`,
+    target: `https://www.target.com/s?searchTerm=${encodeURIComponent(ingredient)}`,
+    aldi: `https://www.aldi.us/en/products/search/?q=${encodeURIComponent(ingredient)}`,
   };
   const url = searchUrls[retailer] || searchUrls.walmart;
   try {
@@ -162,14 +118,13 @@ async function lookupBrowserless(ingredient, retailer) {
     });
     if (!res.ok) return null;
     const html = await res.text();
-    // Extract first dollar-formatted price near a product title
     const priceMatch = html.match(/\$\s?(\d+(?:\.\d{2})?)/);
     const labelMatch = html.match(/<span[^>]*data-automation-id="product-title"[^>]*>([^<]+)<\/span>/)
-                   || html.match(/<h2[^>]*aria-label="([^"]+)"/)
-                   || html.match(/<a[^>]*"product-title-link[^>]*>([^<]+)/);
+      || html.match(/<h2[^>]*aria-label="([^"]+)"/)
+      || html.match(/<a[^>]*"product-title-link[^>]*>([^<]+)/);
     if (!priceMatch) return null;
     const price = parseFloat(priceMatch[1]);
-    if (!price || price > 500) return null; // sanity bound
+    if (!price || price > 500) return null;
     return {
       store: retailer || 'walmart',
       price,
@@ -177,9 +132,49 @@ async function lookupBrowserless(ingredient, retailer) {
       label: (labelMatch && labelMatch[1].slice(0, 80)) || ingredient,
       source: 'browserless_' + (retailer || 'walmart'),
       url,
+      experimental: true,
     };
   } catch { return null; }
 }
 
-// ── Source: Apify (pre-built Walmart/Amazon scrapers, pay-per-result) ────────
-// Uses Apify's "synchronous" actor runs. Token from apify
+// -- Handler -----------------------------------------------------------
+exports.handler = secured(async (event) => {
+  const { body, error } = readBody(event, { maxBytes: 50 * 1024 });
+  if (error) return error;
+
+  const { ingredient, stores = ['kroger', 'walmart'], locationId } = body;
+  if (!ingredient || typeof ingredient !== 'string') {
+    return json(event, 400, { error: 'ingredient (string) is required' });
+  }
+
+  const configured = !!(
+    (process.env.KROGER_CLIENT_ID && process.env.KROGER_CLIENT_SECRET) ||
+    process.env.SERPAPI_KEY ||
+    process.env.BROWSERLESS_API_KEY
+  );
+  if (!configured) return json(event, 200, { results: [], configured: false });
+
+  const jobs = [];
+  const wants = new Set((Array.isArray(stores) ? stores : [stores]).map(String));
+  if (wants.has('kroger')) jobs.push(lookupKroger(ingredient, locationId));
+  if (wants.has('walmart')) {
+    jobs.push(lookupSerpapi(ingredient, 'walmart'));
+    jobs.push(lookupBrowserless(ingredient, 'walmart'));
+  }
+  if (wants.has('serpapi') || wants.has('google')) jobs.push(lookupSerpapi(ingredient, null));
+  for (const r of ['amazon', 'target', 'aldi']) {
+    if (wants.has(r)) jobs.push(lookupBrowserless(ingredient, r));
+  }
+
+  const settled = await Promise.allSettled(jobs);
+  const results = [];
+  const seen = new Set();
+  for (const s of settled) {
+    if (s.status === 'fulfilled' && s.value && !seen.has(s.value.store)) {
+      seen.add(s.value.store);
+      results.push(s.value);
+    }
+  }
+
+  return json(event, 200, { results, configured: true });
+});

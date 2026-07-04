@@ -1,13 +1,11 @@
 // Kitchen Agent — Push Notification Sender (Netlify Function)
+// Auth: Clerk session required.
 // SETUP:
 //   1. Generate a VAPID keypair: npx web-push generate-vapid-keys
-//   2. In Netlify dashboard → Site settings → Environment variables, add:
+//   2. In Netlify env vars, add:
 //        VAPID_PUBLIC_KEY  = <publishable key, also used by the client>
 //        VAPID_PRIVATE_KEY = <private key>
 //        VAPID_SUBJECT     = mailto:you@example.com
-//   3. (Optional) Add a scheduled function or external cron to POST to
-//        /.netlify/functions/notifications-batch
-//      once a day so reminders fire even when the app is closed.
 //
 // Until the env vars are set, this endpoint returns a friendly "not configured"
 // response. The in-app reminder system continues to work without it.
@@ -18,21 +16,10 @@
 //   "payload": { "title": "Thaw the chicken tonight", "body": "Tomorrow's plan needs it", "tag": "thaw-...", "url": "/" }
 // }
 
-const CORS_HEADERS = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'Content-Type',
-  'Access-Control-Allow-Methods': 'POST, OPTIONS',
-};
+const { corsHeaders, secured, readBody } = require('./_lib/http');
 
-exports.handler = async (event) => {
-  if (event.httpMethod === 'OPTIONS') {
-    return { statusCode: 200, headers: CORS_HEADERS, body: '' };
-  }
-  const headers = { ...CORS_HEADERS, 'Content-Type': 'application/json' };
-
-  if (event.httpMethod !== 'POST') {
-    return { statusCode: 405, headers, body: JSON.stringify({ error: 'Method Not Allowed' }) };
-  }
+exports.handler = secured(async (event) => {
+  const headers = { ...corsHeaders(event), 'Content-Type': 'application/json' };
 
   const VAPID_PUBLIC = process.env.VAPID_PUBLIC_KEY;
   const VAPID_PRIVATE = process.env.VAPID_PRIVATE_KEY;
@@ -50,13 +37,11 @@ exports.handler = async (event) => {
     };
   }
 
-  // Lightweight GET-style probe (POST with no body): return public key for client subscribe
-  let body;
-  try { body = JSON.parse(event.body || '{}'); }
-  catch { return { statusCode: 400, headers, body: JSON.stringify({ error: 'Invalid JSON body' }) }; }
+  // Lightweight probe (POST with no subscription): return public key for client subscribe
+  const { body, error } = readBody(event, { maxBytes: 20 * 1024 });
+  if (error) return error;
 
   if (!body.subscription) {
-    // Probe — return the publishable key
     return {
       statusCode: 200,
       headers,
@@ -64,9 +49,6 @@ exports.handler = async (event) => {
     };
   }
 
-  // Send push. We use the web-push library if installed; otherwise fall back to a manual implementation
-  // that uses crypto.subtle (only works for some browsers and only for fcm endpoints — keeping web-push as the
-  // recommended path).
   let webpush;
   try { webpush = require('web-push'); }
   catch (e) {
@@ -75,7 +57,6 @@ exports.handler = async (event) => {
       headers,
       body: JSON.stringify({
         error: 'web-push package not installed. Run `npm install web-push` in your project root and re-deploy.',
-        hint: 'Add `web-push` to package.json so Netlify includes it during the function build.',
       }),
     };
   }
@@ -91,4 +72,4 @@ exports.handler = async (event) => {
       body: JSON.stringify({ error: e.message, body: e.body }),
     };
   }
-};
+});

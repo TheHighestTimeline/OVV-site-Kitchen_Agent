@@ -25,7 +25,7 @@
     Content-Security-Policy = "default-src 'self' 'unsafe-inline' 'unsafe-eval' https: data: blob:; connect-src 'self' https: wss:; img-src 'self' data: blob: https:;"
     Cache-Control = "public, max-age=0, must-revalidate"
 
-[functions."composio"]
+[functions."instacart"]
   timeout = 26
 
 [functions."pantry"]

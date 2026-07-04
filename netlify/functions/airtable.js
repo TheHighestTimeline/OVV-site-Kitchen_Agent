@@ -1,40 +1,44 @@
 // Kitchen Agent — Airtable sync proxy (Netlify Function)
-// Keeps the Airtable PAT server-side. Client posts {action, table, ...payload}.
 //
-// Required env vars:
-//   AIRTABLE_TOKEN    — Personal Access Token (scoped to the kitchen base)
-//   AIRTABLE_BASE_ID  — e.g. appXXXXXXXXXXXXXX
+// SECURITY MODEL (v2):
+//   • Clerk session required. userId is ALWAYS the verified session subject —
+//     any client-supplied userId is ignored, so users can only touch their rows.
+//   • upsert forces fields.userId = session user on every record.
+//   • update/delete verify the target records belong to the session user first.
+//   • listUsers is owner-only.
+//
+// Required env: AIRTABLE_TOKEN, AIRTABLE_BASE_ID
 //
 // Actions:
-//   listForUser  { table, userId }              -> { records: [{id, fields}] }
-//   upsert       { table, records: [...] }      -> { records: [{id, fields}] }
-//                  each record: { id?, fields }  (id present = update, absent = create)
-//   delete       { table, ids: [...] }          -> { deleted: [...] }
-//   ensureUser   { userId, name, fingerprint }  -> { user: {...} }
-//   listUsers    {}                              -> { users: [...] }
+//   listForUser  { table }                    -> { records }
+//   upsert       { table, records: [...] }    -> { records }
+//   delete       { table, ids: [...] }        -> { deleted }
+//   ensureUser   {}                           -> { user }
+//   listUsers    {} (owner only)              -> { users }
 
-const CORS = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'Content-Type',
-  'Access-Control-Allow-Methods': 'POST, OPTIONS',
-};
+const { json, readBody, secured } = require('./_lib/http');
+const { ensureUser } = require('./_lib/users');
 
 const ALLOWED_TABLES = new Set([
   'Users', 'Pantry', 'Plan', 'CustomRecipes', 'Orders', 'Profile', 'CookedMarks',
 ]);
 
-const json = (status, body) => ({
-  statusCode: status,
-  headers: { ...CORS, 'Content-Type': 'application/json' },
-  body: JSON.stringify(body),
-});
-
-// --- Airtable REST helpers ---
 const AT_API = 'https://api.airtable.com/v0';
 
-async function atFetch(baseId, token, path, opts = {}) {
-  const url = `${AT_API}/${baseId}${path}`;
-  const res = await fetch(url, {
+function env() {
+  const token = process.env.AIRTABLE_TOKEN;
+  const baseId = process.env.AIRTABLE_BASE_ID;
+  if (!token || !baseId) {
+    const e = new Error('AIRTABLE_TOKEN or AIRTABLE_BASE_ID is not set in Netlify environment variables.');
+    e.statusCode = 500;
+    throw e;
+  }
+  return { token, baseId };
+}
+
+async function atFetch(path, opts = {}) {
+  const { token, baseId } = env();
+  const res = await fetch(`${AT_API}/${baseId}${path}`, {
     ...opts,
     headers: {
       'Authorization': `Bearer ${token}`,
@@ -46,24 +50,18 @@ async function atFetch(baseId, token, path, opts = {}) {
   let data;
   try { data = JSON.parse(text); } catch { data = { raw: text }; }
   if (!res.ok) {
-    const msg = data?.error?.message || data?.error?.type || `Airtable ${res.status}`;
-    const err = new Error(msg);
-    err.status = res.status;
+    const err = new Error(data?.error?.message || data?.error?.type || `Airtable ${res.status}`);
+    err.statusCode = res.status;
     err.detail = data;
     throw err;
   }
   return data;
 }
 
-// Filter records by userId (Airtable formula). Pantry/Plan/etc. all use a "userId" text field
-// (not a linked record) so the schema is simpler — one PAT scope, no cross-table link setup.
-function userFilterFormula(userId) {
-  // Escape single quotes in userId for the formula literal.
-  const safe = String(userId).replace(/'/g, "\\'");
-  return `{userId}='${safe}'`;
-}
+const escf = (v) => String(v).replace(/'/g, "\\'");
+const userFilterFormula = (userId) => `{userId}='${escf(userId)}'`;
 
-async function listAll(baseId, token, table, formula) {
+async function listAll(table, formula) {
   const records = [];
   let offset;
   do {
@@ -71,33 +69,59 @@ async function listAll(baseId, token, table, formula) {
     if (formula) params.set('filterByFormula', formula);
     params.set('pageSize', '100');
     if (offset) params.set('offset', offset);
-    const data = await atFetch(baseId, token, `/${encodeURIComponent(table)}?${params}`);
+    const data = await atFetch(`/${encodeURIComponent(table)}?${params}`);
     records.push(...(data.records || []));
     offset = data.offset;
   } while (offset);
   return records;
 }
 
-// Airtable's create/update endpoints accept max 10 records per call.
-async function batchUpsert(baseId, token, table, records) {
+// Fetch the user's records in a table and confirm the given ids are all theirs.
+async function assertOwnership(table, ids, userId) {
+  const owned = await listAll(table, userFilterFormula(userId));
+  const ownedIds = new Set(owned.map(r => r.id));
+  const foreign = ids.filter(id => !ownedIds.has(id));
+  if (foreign.length) {
+    const e = new Error('Some records do not belong to your account.');
+    e.statusCode = 403;
+    throw e;
+  }
+}
+
+// SENSITIVE user fields that must never round-trip through the generic sync API.
+const PROTECTED_USER_FIELDS = ['anthropicKeyEnc', 'anthropicKeyLast4', 'role'];
+function stripProtected(record) {
+  if (!record || !record.fields) return record;
+  const fields = { ...record.fields };
+  for (const f of PROTECTED_USER_FIELDS) delete fields[f];
+  return { ...record, fields };
+}
+
+async function batchUpsert(table, records, userId) {
   const out = [];
+  const updates = records.filter(r => r.id);
+  if (updates.length) await assertOwnership(table, updates.map(r => r.id), userId);
+
   for (let i = 0; i < records.length; i += 10) {
     const chunk = records.slice(i, i + 10);
     const creates = chunk.filter(r => !r.id);
-    const updates = chunk.filter(r => r.id);
+    const patches = chunk.filter(r => r.id);
 
     if (creates.length) {
-      const data = await atFetch(baseId, token, `/${encodeURIComponent(table)}`, {
+      const data = await atFetch(`/${encodeURIComponent(table)}`, {
         method: 'POST',
-        body: JSON.stringify({ records: creates.map(r => ({ fields: r.fields })), typecast: true }),
+        body: JSON.stringify({
+          records: creates.map(r => ({ fields: { ...stripProtected(r).fields, userId } })),
+          typecast: true,
+        }),
       });
       out.push(...(data.records || []));
     }
-    if (updates.length) {
-      const data = await atFetch(baseId, token, `/${encodeURIComponent(table)}`, {
+    if (patches.length) {
+      const data = await atFetch(`/${encodeURIComponent(table)}`, {
         method: 'PATCH',
         body: JSON.stringify({
-          records: updates.map(r => ({ id: r.id, fields: r.fields })),
+          records: patches.map(r => ({ id: r.id, fields: { ...stripProtected(r).fields, userId } })),
           typecast: true,
         }),
       });
@@ -107,114 +131,65 @@ async function batchUpsert(baseId, token, table, records) {
   return out;
 }
 
-async function batchDelete(baseId, token, table, ids) {
+async function batchDelete(table, ids, userId) {
+  await assertOwnership(table, ids, userId);
   const deleted = [];
   for (let i = 0; i < ids.length; i += 10) {
     const chunk = ids.slice(i, i + 10);
     const params = new URLSearchParams();
     chunk.forEach(id => params.append('records[]', id));
-    const data = await atFetch(
-      baseId, token,
-      `/${encodeURIComponent(table)}?${params}`,
-      { method: 'DELETE' }
-    );
+    const data = await atFetch(`/${encodeURIComponent(table)}?${params}`, { method: 'DELETE' });
     deleted.push(...(data.records || []).map(r => r.id));
   }
   return deleted;
 }
 
-// --- Handler ---
-exports.handler = async (event) => {
-  if (event.httpMethod === 'OPTIONS') return { statusCode: 204, headers: CORS, body: '' };
-  if (event.httpMethod !== 'POST') return json(405, { error: 'Method not allowed' });
+exports.handler = secured(async (event, auth) => {
+  const { body, error } = readBody(event);
+  if (error) return error;
 
-  const token = process.env.AIRTABLE_TOKEN;
-  const baseId = process.env.AIRTABLE_BASE_ID;
-  if (!token || !baseId) {
-    return json(500, {
-      error: 'AIRTABLE_TOKEN or AIRTABLE_BASE_ID is not set in Netlify environment variables.',
-    });
-  }
-
-  let payload;
-  try { payload = JSON.parse(event.body || '{}'); }
-  catch { return json(400, { error: 'Invalid JSON body' }); }
-
-  const { action, table } = payload;
+  const { action, table } = body;
   if (table && !ALLOWED_TABLES.has(table)) {
-    return json(400, { error: `Unknown table: ${table}` });
+    return json(event, 400, { error: `Unknown table: ${table}` });
   }
+  const userId = auth.userId; // NEVER trust a client-supplied userId
 
-  try {
-    switch (action) {
-
-      case 'listForUser': {
-        const { userId } = payload;
-        if (!userId) return json(400, { error: 'userId required' });
-        const records = await listAll(baseId, token, table, userFilterFormula(userId));
-        return json(200, { records });
-      }
-
-      case 'upsert': {
-        const { records } = payload;
-        if (!Array.isArray(records)) return json(400, { error: 'records[] required' });
-        const out = await batchUpsert(baseId, token, table, records);
-        return json(200, { records: out });
-      }
-
-      case 'delete': {
-        const { ids } = payload;
-        if (!Array.isArray(ids) || !ids.length) return json(200, { deleted: [] });
-        const deleted = await batchDelete(baseId, token, table, ids);
-        return json(200, { deleted });
-      }
-
-      case 'ensureUser': {
-        const { userId, name, fingerprint } = payload;
-        if (!userId) return json(400, { error: 'userId required' });
-        const formula = `{userId}='${String(userId).replace(/'/g, "\\'")}'`;
-        const existing = await listAll(baseId, token, 'Users', formula);
-        if (existing.length) {
-          // Update name/fingerprint if changed
-          const cur = existing[0];
-          const needsUpdate =
-            (name && cur.fields.name !== name) ||
-            (fingerprint && cur.fields.fingerprint !== fingerprint);
-          if (needsUpdate) {
-            const updated = await batchUpsert(baseId, token, 'Users', [{
-              id: cur.id,
-              fields: {
-                ...(name ? { name } : {}),
-                ...(fingerprint ? { fingerprint } : {}),
-              },
-            }]);
-            return json(200, { user: updated[0] });
-          }
-          return json(200, { user: cur });
-        }
-        const created = await batchUpsert(baseId, token, 'Users', [{
-          fields: {
-            userId,
-            name: name || 'Unnamed',
-            fingerprint: fingerprint || '',
-            createdAt: new Date().toISOString(),
-          },
-        }]);
-        return json(200, { user: created[0] });
-      }
-
-      case 'listUsers': {
-        const records = await listAll(baseId, token, 'Users');
-        return json(200, { users: records });
-      }
-
-      default:
-        return json(400, { error: `Unknown action: ${action}` });
+  switch (action) {
+    case 'listForUser': {
+      if (!table) return json(event, 400, { error: 'table required' });
+      let records = await listAll(table, userFilterFormula(userId));
+      if (table === 'Users') records = records.map(stripProtected);
+      return json(event, 200, { records });
     }
-  } catch (err) {
-    return json(err.status || 500, {
-      error: err.message || 'Airtable request failed',
-      detail: err.detail,
-    });
+
+    case 'upsert': {
+      const { records } = body;
+      if (!Array.isArray(records)) return json(event, 400, { error: 'records[] required' });
+      if (table === 'Users') return json(event, 403, { error: 'Users table is managed by the server.' });
+      const out = await batchUpsert(table, records, userId);
+      return json(event, 200, { records: out });
+    }
+
+    case 'delete': {
+      const { ids } = body;
+      if (!Array.isArray(ids) || !ids.length) return json(event, 200, { deleted: [] });
+      if (table === 'Users') return json(event, 403, { error: 'Users table is managed by the server.' });
+      const deleted = await batchDelete(table, ids, userId);
+      return json(event, 200, { deleted });
+    }
+
+    case 'ensureUser': {
+      const user = await ensureUser(auth);
+      return json(event, 200, { user: stripProtected(user) });
+    }
+
+    case 'listUsers': {
+      if (!auth.isOwner) return json(event, 403, { error: 'Owner only.' });
+      const records = await listAll('Users');
+      return json(event, 200, { users: records.map(stripProtected) });
+    }
+
+    default:
+      return json(event, 400, { error: `Unknown action: ${action}` });
   }
-};
+});

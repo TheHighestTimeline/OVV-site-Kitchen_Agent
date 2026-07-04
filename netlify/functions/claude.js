@@ -1,63 +1,70 @@
-// Kitchen Agent — Claude API Proxy (Netlify Function)
-// SETUP: In Netlify dashboard → Site settings → Environment variables, add:
-//   ANTHROPIC_API_KEY = <your key from console.anthropic.com>
+// Kitchen Agent — Claude API proxy (Netlify Function)
+//
+// SECURITY MODEL (v2):
+//   • Every request must carry a valid Clerk session (Authorization: Bearer).
+//   • The Anthropic key used is the AUTHENTICATED USER'S own key, stored
+//     encrypted on their account (see user-keys.js). The owner account may
+//     fall back to the ANTHROPIC_API_KEY env var for testing.
+//   • CORS restricted to this site. Payload capped. max_tokens capped.
+//
+// Request: { task, messages, system?, imageBase64?, images?, mimeType?, model?, max_tokens? }
+//   images: [{ base64, mimeType }] — multi-image support (PDF pages, bulk scan)
 //
 // Model routing:
-//   task = "meal-plan-skeleton" → Haiku (tiny output, must finish fast)
-//   task = "meal-plan-day"      → Sonnet (per-day detail, parallel-safe)
-//   task = "meal-plan"          → Sonnet (legacy single-call path)
-//   task = "substitution"       → Haiku (one-shot, short)
-//   task = anything else        → Sonnet (recipes, vision, etc.)
-//   explicit `model` override   → respected as-is
+//   meal-plan-skeleton | substitution | confidence | pantry-update -> Haiku
+//   everything else -> Sonnet
+//   explicit `model` override respected (allowlisted).
 
-const CORS_HEADERS = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'Content-Type',
-  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+const { MODELS, json, readBody, secured } = require('./_lib/http');
+const { resolveAnthropicKey } = require('./_lib/users');
+
+const HAIKU_TASKS = new Set(['meal-plan-skeleton', 'substitution', 'confidence', 'pantry-update']);
+const ALLOWED_MODELS = new Set([MODELS.SONNET, MODELS.HAIKU]);
+
+const TOKEN_CAPS = {
+  'meal-plan': 6000,
+  'meal-plan-skeleton': 1500,
+  'meal-plan-day': 2200,
+  'substitution': 800,
+  'confidence': 1000,
+  'pantry-update': 800,
+  'identify-item': 500,
+  'identify-items': 1500,
+  'parse-recipe': 3000,
+  'recipe-pdf-page': 4000,
+  'receipt-extract': 2500,
+  'price-refresh': 6000,
+  'suggest': 2500,
+  'normalize-ingredients': 3000,
 };
+const DEFAULT_MAX_TOKENS = 4096;
+const HARD_TOKEN_CAP = 8000;
 
-const MODEL_OPUS   = 'claude-opus-4-7';
-const MODEL_SONNET = 'claude-sonnet-4-6';
-const MODEL_HAIKU  = 'claude-haiku-4-5-20251001';
+exports.handler = secured(async (event, auth) => {
+  const { body, error } = readBody(event);
+  if (error) return error;
 
-exports.handler = async (event) => {
-  if (event.httpMethod === 'OPTIONS') {
-    return { statusCode: 200, headers: CORS_HEADERS, body: '' };
-  }
+  const { task, messages, system, imageBase64, images, mimeType, model: modelOverride, max_tokens } = body;
 
-  const headers = { ...CORS_HEADERS, 'Content-Type': 'application/json' };
+  let model = HAIKU_TASKS.has(task) ? MODELS.HAIKU : MODELS.SONNET;
+  if (modelOverride && ALLOWED_MODELS.has(modelOverride)) model = modelOverride;
 
-  if (event.httpMethod !== 'POST') {
-    return { statusCode: 405, headers, body: JSON.stringify({ error: 'Method Not Allowed' }) };
-  }
-
-  let body;
-  try {
-    body = JSON.parse(event.body || '{}');
-  } catch {
-    return { statusCode: 400, headers, body: JSON.stringify({ error: 'Invalid JSON body' }) };
-  }
-
-  const { task, messages, imageBase64, mimeType, model: modelOverride } = body;
-  let routedModel = MODEL_SONNET;
-  if (task === 'meal-plan-skeleton' || task === 'substitution') routedModel = MODEL_HAIKU;
-  const model = modelOverride || routedModel;
-
-  const apiKey = process.env.ANTHROPIC_API_KEY;
-  if (!apiKey) {
-    return {
-      statusCode: 500,
-      headers,
-      body: JSON.stringify({ error: 'ANTHROPIC_API_KEY is not set. Go to Netlify → Site → Environment variables and add it.' }),
-    };
-  }
+  const { key: apiKey } = await resolveAnthropicKey(auth);
 
   let msgs = Array.isArray(messages) ? messages.map((m) => ({ ...m })) : [];
   if (msgs.length === 0) {
-    return { statusCode: 400, headers, body: JSON.stringify({ error: 'messages array is required' }) };
+    return json(event, 400, { error: 'messages array is required' });
   }
 
-  if (imageBase64) {
+  // Attach image(s) to the last user message.
+  const imageBlocks = [];
+  if (imageBase64) imageBlocks.push({ type: 'image', source: { type: 'base64', media_type: mimeType || 'image/jpeg', data: imageBase64 } });
+  if (Array.isArray(images)) {
+    for (const img of images.slice(0, 12)) {
+      if (img && img.base64) imageBlocks.push({ type: 'image', source: { type: 'base64', media_type: img.mimeType || 'image/jpeg', data: img.base64 } });
+    }
+  }
+  if (imageBlocks.length) {
     const lastIdx = msgs.length - 1;
     const lastMsg = msgs[lastIdx];
     if (lastMsg.role === 'user') {
@@ -67,61 +74,38 @@ exports.handler = async (event) => {
           : Array.isArray(lastMsg.content)
           ? lastMsg.content.map((c) => (c.type === 'text' ? c.text : '')).join(' ')
           : '';
-      msgs[lastIdx] = {
-        role: 'user',
-        content: [
-          { type: 'image', source: { type: 'base64', media_type: mimeType || 'image/jpeg', data: imageBase64 } },
-          { type: 'text', text: textContent },
-        ],
-      };
+      msgs[lastIdx] = { role: 'user', content: [...imageBlocks, { type: 'text', text: textContent }] };
     }
   }
 
-  const maxTokens = task === 'meal-plan' ? 6000
-                  : task === 'meal-plan-skeleton' ? 1500
-                  : task === 'meal-plan-day' ? 2200
-                  : task === 'substitution' ? 800
-                  : 4096;
+  const cap = TOKEN_CAPS[task] || DEFAULT_MAX_TOKENS;
+  const maxTokens = Math.min(HARD_TOKEN_CAP, Math.max(64, parseInt(max_tokens) || cap));
 
-  try {
-    const response = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: {
-        'x-api-key': apiKey,
-        'anthropic-version': '2023-06-01',
-        'content-type': 'application/json',
-      },
-      body: JSON.stringify({
-        model,
-        max_tokens: maxTokens,
-        messages: msgs,
-      }),
-    });
+  const payload = { model, max_tokens: maxTokens, messages: msgs };
+  if (system) payload.system = String(system).slice(0, 8000);
 
-    if (!response.ok) {
-      const errText = await response.text();
-      console.error('Anthropic API error ' + response.status + ':', errText);
-      return {
-        statusCode: response.status,
-        headers,
-        body: JSON.stringify({ error: 'Anthropic API returned ' + response.status + ': ' + errText }),
-      };
-    }
+  const response = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: {
+      'x-api-key': apiKey,
+      'anthropic-version': '2023-06-01',
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+  });
 
-    const data = await response.json();
-    const content = (data.content && data.content[0] && data.content[0].text) || '';
-
-    return {
-      statusCode: 200,
-      headers,
-      body: JSON.stringify({ content, model, usage: data.usage }),
-    };
-  } catch (e) {
-    console.error('Claude proxy error:', e);
-    return {
-      statusCode: 500,
-      headers,
-      body: JSON.stringify({ error: 'Proxy error: ' + e.message }),
-    };
+  if (!response.ok) {
+    const errText = await response.text();
+    console.error(`Anthropic API error ${response.status} (user ${auth.userId}, task ${task})`);
+    let friendly = `Anthropic API returned ${response.status}`;
+    if (response.status === 401) friendly = 'Your Anthropic API key was rejected. Update it in Settings.';
+    if (response.status === 429) friendly = 'Rate limited by Anthropic. Wait a few seconds and try again.';
+    if (response.status === 529) friendly = 'Anthropic is overloaded. Try again shortly.';
+    return json(event, response.status, { error: friendly, detail: errText.slice(0, 400) });
   }
-};
+
+  const data = await response.json();
+  const content = (data.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('\n');
+
+  return json(event, 200, { content, model, usage: data.usage });
+});

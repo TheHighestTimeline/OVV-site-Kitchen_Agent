@@ -1,13 +1,10 @@
 // Kitchen Agent — Recipe URL Importer (Netlify Function)
-// SETUP: Requires ANTHROPIC_API_KEY env var (same as claude.js)
+// Auth: Clerk session required; parsing runs on the user's own Anthropic key.
 // Supports: YouTube, Instagram, any recipe website with JSON-LD or plain HTML
 // Timeout: set to 26s in netlify.toml
 
-const CORS_HEADERS = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'Content-Type',
-  'Access-Control-Allow-Methods': 'POST, OPTIONS',
-};
+const { MODELS, json, readBody, secured } = require('./_lib/http');
+const { resolveAnthropicKey } = require('./_lib/users');
 
 // All ingredient IDs the app knows about — Claude maps imported ingredients to these
 const INGREDIENT_IDS = [
@@ -167,7 +164,6 @@ async function extractYouTube(url) {
 }
 
 async function extractInstagram(url) {
-  // Normalize to /p/ or /reel/ URL
   const pageRes = await fetch(url, {
     headers: {
       'User-Agent':
@@ -272,7 +268,6 @@ async function extractGeneric(url) {
   }
 
   // No JSON-LD Recipe — extract readable text from HTML
-  // Try to find main content area
   const mainMatch =
     html.match(/<main[^>]*>([\s\S]*?)<\/main>/i) ||
     html.match(/<article[^>]*>([\s\S]*?)<\/article>/i) ||
@@ -286,7 +281,7 @@ async function extractGeneric(url) {
   return { content, source: title || url, source_url: url };
 }
 
-// ── Claude Opus recipe parser ─────────────────────────────────────────
+// ── Claude recipe parser ─────────────────────────────────────────────
 
 async function parseWithClaude(extracted, apiKey) {
   const prompt = `You are a recipe extraction expert. Extract the recipe from the content below and return it as structured JSON. Be precise — include exact ingredient measurements and clear step-by-step instructions. Strip any unrelated content (blog stories, ads, life anecdotes, author bios).
@@ -346,7 +341,7 @@ Notes:
       'content-type': 'application/json',
     },
     body: JSON.stringify({
-      model: 'claude-sonnet-4-6',
+      model: MODELS.SONNET,
       max_tokens: 2048,
       messages: [{ role: 'user', content: prompt }],
     }),
@@ -372,46 +367,27 @@ Notes:
 
 // ── Handler ───────────────────────────────────────────────────────────
 
-exports.handler = async (event) => {
-  if (event.httpMethod === 'OPTIONS') {
-    return { statusCode: 200, headers: CORS_HEADERS, body: '' };
-  }
-
-  const headers = { ...CORS_HEADERS, 'Content-Type': 'application/json' };
-
-  if (event.httpMethod !== 'POST') {
-    return { statusCode: 405, headers, body: JSON.stringify({ error: 'Method Not Allowed' }) };
-  }
-
-  let body;
-  try {
-    body = JSON.parse(event.body || '{}');
-  } catch {
-    return { statusCode: 400, headers, body: JSON.stringify({ error: 'Invalid JSON body' }) };
-  }
+exports.handler = secured(async (event, auth) => {
+  const { body, error } = readBody(event);
+  if (error) return error;
 
   const { url, text: pastedText } = body;
   if (!url && !pastedText) {
-    return { statusCode: 400, headers, body: JSON.stringify({ error: 'url or text is required' }) };
+    return json(event, 400, { error: 'url or text is required' });
   }
 
-  const apiKey = process.env.ANTHROPIC_API_KEY;
-  if (!apiKey) {
-    return {
-      statusCode: 500,
-      headers,
-      body: JSON.stringify({ error: 'ANTHROPIC_API_KEY not configured' }),
-    };
-  }
+  const { key: apiKey } = await resolveAnthropicKey(auth);
 
-  try {
-    let extracted;
-
-    if (pastedText) {
-      // User pasted raw text (recipe, description, etc.)
-      extracted = { content: pastedText, source: 'Pasted recipe', source_url: '' };
-    } else {
-      const urlLower = url.toLowerCase();
+  let extracted;
+  if (pastedText) {
+    // User pasted raw text (recipe, description, etc.)
+    extracted = { content: pastedText, source: 'Pasted recipe', source_url: '' };
+  } else {
+    let parsedUrl;
+    try { parsedUrl = new URL(url); } catch { return json(event, 400, { error: 'Invalid URL' }); }
+    if (!/^https?:$/.test(parsedUrl.protocol)) return json(event, 400, { error: 'Only http(s) URLs are supported' });
+    const urlLower = url.toLowerCase();
+    try {
       if (urlLower.includes('youtube.com') || urlLower.includes('youtu.be')) {
         extracted = await extractYouTube(url);
       } else if (urlLower.includes('instagram.com')) {
@@ -419,21 +395,11 @@ exports.handler = async (event) => {
       } else {
         extracted = await extractGeneric(url);
       }
+    } catch (e) {
+      return json(event, 422, { error: `Couldn't read that page (${e.message}). Try pasting the recipe text instead.` });
     }
-
-    const recipe = await parseWithClaude(extracted, apiKey);
-
-    return {
-      statusCode: 200,
-      headers,
-      body: JSON.stringify({ recipe }),
-    };
-  } catch (e) {
-    console.error('Import error:', e.message);
-    return {
-      statusCode: 500,
-      headers,
-      body: JSON.stringify({ error: e.message }),
-    };
   }
-};
+
+  const recipe = await parseWithClaude(extracted, apiKey);
+  return json(event, 200, { recipe });
+});
