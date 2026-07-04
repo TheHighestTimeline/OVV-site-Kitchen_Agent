@@ -3270,11 +3270,21 @@ function MealPlan(){
               <div className="text-sm text-stone-600 mt-0.5">
                 Claude builds a 7-day plan using your saved preferences, budget, and pantry. One tap.
               </div>
+              <div className="flex items-center gap-2 mt-3 flex-wrap">
+                <span className="text-xs text-stone-500">Recipes from:</span>
+                {[['mix','✨ Mix'],['bank','📚 My library only'],['ai','🎲 Invent new']].map(([id,label]) => (
+                  <button key={id}
+                    onClick={()=>setKey('profile', { ...state.profile, plan_source: id })}
+                    className={'px-3 py-1.5 rounded-full text-xs font-medium border min-h-[36px] ' + ((state.profile.plan_source || 'mix') === id ? 'bg-brand-500 text-white border-brand-500' : 'bg-white text-stone-700 border-stone-300')}>
+                    {label}
+                  </button>
+                ))}
+              </div>
               <Button variant="leaf" onClick={autoPlanClick} disabled={aiPlanning} className="mt-3">
                 <Icon name="spark" cls="w-4 h-4"/>{aiPlanning ? 'Planning…' : 'Plan my week'}
               </Button>
               {!Claude.isEnabled() && (
-                <div className="text-xs text-amber-700 mt-2">Needs an Anthropic key — <button onClick={()=>go('settings')} className="underline">add it in Settings</button>.</div>
+                <div className="text-xs text-amber-700 mt-2">Needs your AI key — <button onClick={()=>go('settings')} className="underline">connect it in Settings</button>.</div>
               )}
             </div>
           </div>
@@ -5659,9 +5669,12 @@ function ShoppingList(){
         if (!r) return;
         const mult = (slot === 'lunch' && mealPrepInfo && rid === mealPrepInfo.recipeId)
           ? mealPrepInfo.multiplier : 1;
-        const lines = Array.isArray(r.ingredients) ? r.ingredients : [];
+        const rawLines = (window.KA_ingredientsFor ? window.KA_ingredientsFor(r) : r.ingredients) || [];
+        const lines = Array.isArray(rawLines) ? rawLines : [];
         if (lines.length) {
-          lines.forEach(line => addLine(typeof line === 'string' ? line : (line && line.name) || '', r, mult, r.name));
+          lines.forEach(line => addLine(
+            typeof line === 'string' ? line : ((line && line.qty ? line.qty + ' ' : '') + ((line && line.name) || '')),
+            r, mult, r.name));
         } else {
           // No ingredient lines (rare) — fall back to canonical list, 1 use each
           (r.canonical_ingredients || []).forEach(cid => {
@@ -8892,8 +8905,14 @@ function RecipeStepCleanup({ data, notify }) {
         const newSteps = await window.KA_cleanupRecipeSteps(r);
         window.KA_saveCleanedSteps(r.id, newSteps);
       } catch (e) {
-        console.warn('cleanup failed for', r.id, e.message);
+        console.warn('step cleanup failed for', r.id, e.message);
         failures++;
+      }
+      try {
+        const newIngs = await window.KA_cleanupRecipeIngredients(r);
+        window.KA_saveCleanedIngredients(r.id, newIngs);
+      } catch (e) {
+        console.warn('ingredient cleanup failed for', r.id, e.message);
       }
     }
     setProgress(p => ({ ...p, done: queue.length, running: false, cancelled: cancelRef.current }));
@@ -9208,6 +9227,31 @@ function Settings(){
       </Section>
       </>)}
       {tab === 'diet' && (<>
+      <Section title="Never suggest these">
+        <Card>
+          <div className="text-xs text-stone-500 mb-2">
+            Dishes the meal planner must never offer. Add from the plan review (🚫 Never) or type one below.
+          </div>
+          <div className="flex flex-wrap gap-2 mb-3">
+            {(form.excluded_recipes || []).map((name, i) => (
+              <span key={i} className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-stone-100 rounded-full text-xs">
+                {name}
+                <button onClick={()=>setForm({...form, excluded_recipes: (form.excluded_recipes||[]).filter((_,idx)=>idx!==i)})}
+                  className="text-stone-400 hover:text-red-500">✕</button>
+              </span>
+            ))}
+            {!(form.excluded_recipes || []).length && <span className="text-xs text-stone-400">Nothing excluded yet.</span>}
+          </div>
+          <div className="flex gap-2">
+            <Input placeholder="e.g. Tuna casserole" value={form._exclDraft || ''}
+              onChange={e=>setForm({...form, _exclDraft: e.target.value})}
+              onKeyDown={e=>{ if (e.key==='Enter' && (form._exclDraft||'').trim()) { setForm({...form, excluded_recipes: [ ...(form.excluded_recipes||[]), form._exclDraft.trim() ], _exclDraft: ''}); } }}/>
+            <Button variant="outline" disabled={!(form._exclDraft||'').trim()}
+              onClick={()=>setForm({...form, excluded_recipes: [ ...(form.excluded_recipes||[]), form._exclDraft.trim() ], _exclDraft: ''})}>Add</Button>
+          </div>
+          <p className="text-[11px] text-stone-500 mt-2">Remember to hit Save at the bottom.</p>
+        </Card>
+      </Section>
       <Section title="Diet & restrictions">
         <Card>
           <div className="text-xs text-stone-500 mb-2">Hard restrictions — Claude will never plan a meal that violates these.</div>
@@ -9914,6 +9958,63 @@ window.KA_clearCleanedSteps = function() {
   try { localStorage.removeItem('kitchenAgent:v2:recipeStepOverrides'); return true; }
   catch { return false; }
 };
+
+/* v17: ingredient overrides — AI-repaired ingredient lines, keyed by recipe id */
+window.KA_getCleanedIngredients = function(recipe) {
+  if (!recipe) return null;
+  try {
+    const map = JSON.parse(localStorage.getItem('kitchenAgent:v2:recipeIngOverrides') || '{}');
+    const entry = map[recipe.id];
+    return entry && Array.isArray(entry.ingredients) ? entry.ingredients : null;
+  } catch { return null; }
+};
+window.KA_saveCleanedIngredients = function(recipeId, ingredients) {
+  try {
+    const map = JSON.parse(localStorage.getItem('kitchenAgent:v2:recipeIngOverrides') || '{}');
+    map[recipeId] = { ingredients, cleaned_at: Date.now() };
+    localStorage.setItem('kitchenAgent:v2:recipeIngOverrides', JSON.stringify(map));
+    return true;
+  } catch (e) { console.warn('saveCleanedIngredients failed:', e); return false; }
+};
+window.KA_ingredientsFor = function(recipe) {
+  if (!recipe) return [];
+  const cleaned = window.KA_getCleanedIngredients(recipe);
+  if (cleaned && cleaned.length) return cleaned;
+  return recipe.ingredients || [];
+};
+
+/* v17: repair one recipe's ingredient lines (fixes OCR/layout damage from imports) */
+window.KA_cleanupRecipeIngredients = async function(recipe) {
+  if (!recipe) throw new Error('No recipe');
+  const original = (recipe.ingredients || []).map(i => typeof i === 'string' ? i : ((i.qty ? i.qty + ' ' : '') + (i.name || ''))).join('\n');
+  if (!original.trim()) return [];
+  const prompt = `These recipe ingredient lines may be damaged from a PDF/OCR import: merged columns, section headers glued into lines, split quantities, stray characters.
+
+RECIPE: ${recipe.name || 'Unknown'} (serves ${recipe.servings || '?'})
+
+CURRENT LINES:
+${original}
+
+Return the corrected ingredient list. RULES:
+- One ingredient per line, format: "<quantity> <unit> <ingredient>, <prep note>" (e.g. "2 tsp olive oil, for cooking").
+- Keep EVERY real ingredient and its exact quantity. Never invent quantities.
+- Un-merge lines that contain two ingredients or a stray column fragment.
+- Move section labels (e.g. "Spicy Sauce:") into a trailing note on the first item of that section, like "(for spicy sauce)".
+- Drop pure junk fragments (single stray characters, page numbers).
+
+Respond ONLY with JSON: {"ingredients": ["...", "..."]}`;
+  const raw = await window.KA_claude({
+    task: 'normalize-ingredients',
+    messages: [{ role: 'user', content: prompt }],
+  });
+  const m = raw.match(/\{[\s\S]*\}/);
+  if (!m) throw new Error('No JSON in response');
+  const parsed = JSON.parse(m[0]);
+  if (!parsed.ingredients || !Array.isArray(parsed.ingredients) || !parsed.ingredients.length) {
+    throw new Error('Empty ingredients from cleanup');
+  }
+  return parsed.ingredients;
+};
 /* Helper: returns the cleaned-up steps if any, otherwise the original recipe.steps */
 window.KA_stepsFor = function(recipe) {
   if (!recipe) return [];
@@ -10326,6 +10427,21 @@ window.KA_claudeMealPlan = async function() {
     `${m.name}${m.allergies?.length ? ' (allergic: ' + m.allergies.join(', ') + ')' : ''}${m.dislikes?.length ? ' (dislikes: ' + m.dislikes.join(', ') + ')' : ''}`
   ).join('; ');
   const perMealMax = profile.per_meal_time_max || 0;
+  const planSource = profile.plan_source || 'mix'; // 'ai' (invent) | 'bank' (only my recipes) | 'mix'
+  const excluded = (profile.excluded_recipes || []).slice(0, 80);
+
+  // Recipe bank for bank/mix modes: real recipes from the library (seeded + custom + imported)
+  const allBank = (window.__KA_DATA && window.__KA_DATA.recipes) || [];
+  const bankPool = planSource === 'ai' ? [] : allBank.filter(r =>
+    r && r.name && !excluded.some(x => x.toLowerCase() === r.name.toLowerCase())
+  );
+  const bankByName = {};
+  bankPool.forEach(r => { bankByName[r.name.toLowerCase()] = r; });
+  // Compact catalog for the prompt (name + slots), capped to keep tokens sane.
+  const bankCatalog = bankPool.slice(0, 140).map(r =>
+    `${r.name} [${(r.meal_types || ['dinner']).join('/')}]`
+  ).join('; ');
+
   const planLength = pantryEmpty ? 14 : 7;
   const targetBudget = pantryEmpty ? budget * 2 : budget;
   const dailyBudget = (targetBudget / planLength).toFixed(2);
@@ -10341,6 +10457,7 @@ window.KA_claudeMealPlan = async function() {
     dietary && dietary !== 'no specific notes' ? `Special this week: ${dietary}.` : null,
     pantryItems ? `Pantry (already have — use, $0 cost): ${pantryItems}.` : null,
     expiringSoon ? `Expiring in ≤5 days (prioritize early in week): ${expiringSoon}.` : null,
+    excluded.length ? `NEVER include these dishes (user excluded them): ${excluded.join('; ')}.` : null,
   ].filter(Boolean).join(' ');
 
   const statusEl = document.getElementById('ka-claude-plan-status');
@@ -10358,6 +10475,8 @@ For each day, return:
 RULES:
 - Vary cuisines across days (no back-to-back repeats).
 - Account for leftovers: at least 2 lunches should reuse a previous dinner. Tag those with leftover_from.
+${planSource === 'bank' && bankCatalog ? `- USE ONLY these recipes from the user's library (copy names EXACTLY, match the slot in brackets): ${bankCatalog}` : ''}
+${planSource === 'mix' && bankCatalog ? `- PREFER recipes from the user's library when they fit (copy names EXACTLY): ${bankCatalog}. Invent a new dish only when nothing in the library fits the slot/constraints.` : ''}
 ${mealPrep ? (
     profile.meal_prep_lunch_2
       ? `- MEAL-PREP MODE (TWO LANES): pick TWO different lunch recipes. Recipe A repeats for ${profile.meal_prep_lunch_count || 4} days; Recipe B repeats for ${profile.meal_prep_lunch_count_2 || 3} days. Remaining days use dinner leftovers.`
@@ -10423,7 +10542,41 @@ Respond with ONLY JSON:
   ${slots.map(slot => day[slot] ? `"${slot}": {"name":"...","servings":2,"estimated_cost":0,"uses_pantry":[],"ingredients_to_buy":[],"equipment_used":[],"notes":"","leftover_from":null}` : '').filter(Boolean).join(',\n  ')}
 }`;
 
+  // A bank recipe needs no AI detail — it already has real ingredients.
+  const bankDetailFor = (day, slot) => {
+    const nm = (day[slot] || '').toLowerCase().trim();
+    const r = nm && bankByName[nm];
+    if (!r) return null;
+    const lines = (window.KA_ingredientsFor ? window.KA_ingredientsFor(r) : r.ingredients) || [];
+    return {
+      name: r.name,
+      servings: r.servings || 2,
+      estimated_cost: typeof r.estimated_cost === 'number' ? r.estimated_cost : 0,
+      uses_pantry: [],
+      ingredients_to_buy: lines.map(l => ({ item: typeof l === 'string' ? l : ((l.qty ? l.qty + ' ' : '') + (l.name || '')), qty: '', cost: 0 })),
+      equipment_used: r.equipment_used || [],
+      notes: r.notes || '',
+      leftover_from: day.leftover_from || null,
+      _bank_recipe_id: r.id,
+    };
+  };
+
   const detailPromises = days.map((day, idx) => (async () => {
+    // Resolve library matches up-front
+    const bankSlots = {};
+    let unresolved = 0;
+    slots.forEach(slot => {
+      if (!day[slot]) return;
+      const bd = bankDetailFor(day, slot);
+      if (bd) bankSlots[slot] = bd; else unresolved++;
+    });
+    if (unresolved === 0) {
+      // Whole day comes from the library — no AI call needed
+      const synth = { day_index: day.day_index, date_label: day.date_label, ...bankSlots };
+      progress.done++;
+      setStatus(`⏳ Filled ${progress.done}/${progress.total} days…`);
+      return synth;
+    }
     try {
       const raw = await window.KA_claude({
         task: 'meal-plan-day',
@@ -10432,6 +10585,7 @@ Respond with ONLY JSON:
       const m = raw.match(/\{[\s\S]*\}/);
       if (!m) throw new Error('day ' + idx + ': no JSON');
       const detail = JSON.parse(m[0]);
+      Object.assign(detail, bankSlots); // library recipes always win over AI detail
       progress.done++;
       setStatus(`⏳ Filled ${progress.done}/${progress.total} days…`);
       return detail;
@@ -10442,7 +10596,7 @@ Respond with ONLY JSON:
       // Fallback: synthesize a barebones detail so the plan still renders
       const synth = { day_index: day.day_index, date_label: day.date_label };
       slots.forEach(slot => {
-        if (day[slot]) synth[slot] = { name: day[slot], servings: 2, estimated_cost: 0, uses_pantry: [], ingredients_to_buy: [], equipment_used: [], notes: '(detail unavailable — retry)', leftover_from: day.leftover_from || null };
+        if (day[slot]) synth[slot] = bankDetailFor(day, slot) || { name: day[slot], servings: 2, estimated_cost: 0, uses_pantry: [], ingredients_to_buy: [], equipment_used: [], notes: '(detail unavailable — retry)', leftover_from: day.leftover_from || null };
       });
       return synth;
     }
@@ -10541,6 +10695,8 @@ window.KA_applyClaudePlan = function(plan) {
       ['breakfast','lunch','dinner','snack'].forEach(slot => {
         const meal = day[slot];
         if (!meal || !meal.name) return;
+        // Library recipe: reference it directly so the shopping list gets its real ingredient lines.
+        if (meal._bank_recipe_id) { slotMap[slot] = meal._bank_recipe_id; return; }
         const customs = JSON.parse(localStorage.getItem('kitchenAgent:v2:customRecipes') || '[]');
         let existingRec = customs.find(r => r.name === meal.name && (r.meal_types||[]).includes(slot));
         if (!existingRec) {
@@ -10578,10 +10734,12 @@ window.KA_swapClaudeMeal = async function(dayIdx, slot, modalRefresh) {
   const remainingBudget = target - planTotalCost_(plan) + (currentMeal.estimated_cost || 0);
   const dietary = (JSON.parse(localStorage.getItem('kitchenAgent:v2:profile')||'{}').preferences_text) || 'no specific restrictions';
 
+  const excludedNow = (JSON.parse(localStorage.getItem('kitchenAgent:v2:profile')||'{}').excluded_recipes) || [];
   const swapPrompt = `Suggest ONE alternative ${slot} recipe to replace "${currentMeal.name}" on ${currentDay.date_label}.
 
 CONSTRAINTS:
 - Must NOT be any of: ${usedNames.join(', ')}.
+${excludedNow.length ? '- NEVER suggest: ' + excludedNow.join('; ') + '.' : ''}
 - estimated_cost must be <= $${Math.max(2, remainingBudget).toFixed(2)} (this keeps the total grocery bill within +/-10% of $${plan._budget}).
 - Use realistic 2025 US grocery prices. Don't include items already in the pantry in cost.
 - Dietary preference: ${dietary}.
@@ -10705,6 +10863,7 @@ function showMealPlanResult(plan) {
                       ${meal.equipment_used?.length ? `<div style="font-size:0.72rem;color:#78716c;margin-top:2px;">🍳 ${meal.equipment_used.join(' · ')}</div>` : ''}
                       ${meal.notes ? `<div style="font-size:0.78rem;color:#78716c;margin-top:2px;">${meal.notes}</div>` : ''}
                       <button class="ka-mp-swap" data-day="${dIdx}" data-slot="${slot}" style="margin-top:6px;font-size:0.74rem;color:#c96b4a;background:transparent;border:1px solid #f5e6e0;padding:3px 9px;border-radius:99px;cursor:pointer;font-weight:600;">↔ Swap</button>
+                      <button class="ka-mp-exclude" data-day="${dIdx}" data-slot="${slot}" title="Never suggest this dish again" style="margin-top:6px;margin-left:4px;font-size:0.74rem;color:#78716c;background:transparent;border:1px solid #e7e5e4;padding:3px 9px;border-radius:99px;cursor:pointer;">🚫 Never</button>
                     </div>
                   </div>
                 `;
@@ -10775,6 +10934,27 @@ function showMealPlanResult(plan) {
       const dayIdx = parseInt(btn.getAttribute('data-day'));
       const slot = btn.getAttribute('data-slot');
       btn.textContent = '⏳ swapping…';
+      btn.disabled = true;
+      await window.KA_swapClaudeMeal(dayIdx, slot, refresh);
+    };
+  });
+
+  // "🚫 Never" — add the dish to the exclusion list, then swap it out.
+  modal.querySelectorAll('.ka-mp-exclude').forEach(btn => {
+    btn.onclick = async () => {
+      const dayIdx = parseInt(btn.getAttribute('data-day'));
+      const slot = btn.getAttribute('data-slot');
+      const meal = plan.days[dayIdx] && plan.days[dayIdx][slot];
+      if (meal && meal.name) {
+        try {
+          const prof = JSON.parse(localStorage.getItem('kitchenAgent:v2:profile') || '{}');
+          const list = Array.isArray(prof.excluded_recipes) ? prof.excluded_recipes : [];
+          if (!list.some(x => x.toLowerCase() === meal.name.toLowerCase())) list.push(meal.name);
+          prof.excluded_recipes = list.slice(-100);
+          localStorage.setItem('kitchenAgent:v2:profile', JSON.stringify(prof));
+        } catch {}
+      }
+      btn.textContent = '⏳';
       btn.disabled = true;
       await window.KA_swapClaudeMeal(dayIdx, slot, refresh);
     };
