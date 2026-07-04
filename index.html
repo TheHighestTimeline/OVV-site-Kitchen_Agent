@@ -185,6 +185,102 @@ const store = {
   clearAll(){ Object.keys(localStorage).filter(k=>k.startsWith(NS)).forEach(k=>localStorage.removeItem(k)); }
 };
 
+
+/* =====================================================================
+   AUTH (Clerk) + authenticated API helper
+   =====================================================================
+   Set your Clerk publishable key below (Netlify → this one spot only).
+   Get it at https://dashboard.clerk.com → API Keys → Publishable key.
+   While it still says REPLACE, the app runs in local-only mode:
+   no cloud sync and no AI features (all server functions require sign-in).
+   ===================================================================== */
+const KA_CONFIG = {
+  CLERK_PUBLISHABLE_KEY: 'pk_test_REPLACE_WITH_YOUR_CLERK_PUBLISHABLE_KEY',
+};
+
+const Auth = {
+  _clerk: null,
+  _loadPromise: null,
+  configured(){
+    const k = KA_CONFIG.CLERK_PUBLISHABLE_KEY || '';
+    return /^pk_(test|live)_/.test(k) && k.indexOf('REPLACE') === -1;
+  },
+  load(){
+    if (this._loadPromise) return this._loadPromise;
+    if (!this.configured()) { this._loadPromise = Promise.resolve(null); return this._loadPromise; }
+    this._loadPromise = new Promise((resolve) => {
+      const st = document.createElement('script');
+      st.async = true;
+      st.crossOrigin = 'anonymous';
+      st.setAttribute('data-clerk-publishable-key', KA_CONFIG.CLERK_PUBLISHABLE_KEY);
+      st.src = 'https://cdn.jsdelivr.net/npm/@clerk/clerk-js@5/dist/clerk.browser.js';
+      st.onload = async () => {
+        try {
+          await window.Clerk.load();
+          this._clerk = window.Clerk;
+          // Reload UI when auth state flips (sign-in modal completes, sign-out elsewhere)
+          let hadUser = !!this._clerk.user;
+          this._clerk.addListener(({ user }) => {
+            const hasUser = !!user;
+            if (hasUser !== hadUser) { hadUser = hasUser; setTimeout(() => location.reload(), 400); }
+          });
+          resolve(this._clerk);
+        } catch (e) {
+          console.warn('[Auth] Clerk load failed:', e.message);
+          resolve(null);
+        }
+      };
+      st.onerror = () => { console.warn('[Auth] Clerk script failed to load'); resolve(null); };
+      document.head.appendChild(st);
+    });
+    return this._loadPromise;
+  },
+  isSignedIn(){ return !!(this._clerk && this._clerk.user); },
+  userId(){ return (this._clerk && this._clerk.user) ? this._clerk.user.id : null; },
+  email(){
+    const u = this._clerk && this._clerk.user;
+    return (u && u.primaryEmailAddress && u.primaryEmailAddress.emailAddress) || '';
+  },
+  name(){
+    const u = this._clerk && this._clerk.user;
+    return u ? (u.fullName || u.firstName || u.username || this.email() || '') : '';
+  },
+  async token(){
+    try { return (this._clerk && this._clerk.session) ? await this._clerk.session.getToken() : null; }
+    catch { return null; }
+  },
+  async openSignIn(){ await this.load(); if (this._clerk) this._clerk.openSignIn({}); },
+  async signOut(){
+    try { if (this._clerk) await this._clerk.signOut(); } catch {}
+    location.reload();
+  },
+  mountSignIn(el){ if (this._clerk && el) this._clerk.mountSignIn(el, {}); },
+};
+window.KA_Auth = Auth;
+
+// Authenticated call to a Netlify function. Every server feature goes through here.
+async function KA_api(fn, body, opts){
+  opts = opts || {};
+  const token = await Auth.token();
+  const headers = { 'Content-Type': 'application/json' };
+  if (token) headers['Authorization'] = 'Bearer ' + token;
+  const res = await fetch('/.netlify/functions/' + fn, {
+    method: opts.method || 'POST',
+    headers,
+    body: JSON.stringify(body || {}),
+  });
+  const data = await res.json().catch(() => ({ error: 'Bad response from ' + fn }));
+  if (!res.ok) {
+    const err = new Error(data.error || (fn + ' failed (' + res.status + ')'));
+    err.status = res.status;
+    err.code = data.code;
+    if (res.status === 401) err.message = 'Sign in to use this feature.';
+    throw err;
+  }
+  return data;
+}
+window.KA_api = KA_api;
+
 /* =====================================================================
    CLOUD SYNC (Airtable, via /.netlify/functions/airtable)
    =====================================================================
@@ -220,27 +316,14 @@ const Cloud = (() => {
   };
 
   async function call(action, body){
-    const res = await fetch(ENDPOINT, {
-      method: 'POST',
-      headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ action, ...body }),
-    });
-    const data = await res.json().catch(()=>({error:'Bad JSON from airtable function'}));
-    if (!res.ok) throw new Error(data.error || `airtable fn ${res.status}`);
-    return data;
+    // All requests carry the Clerk session; the server derives userId from it.
+    return KA_api('airtable', { action, ...(body || {}) });
   }
 
-  function getUserId(){ return store.get('userId', null); }
-  function getUserName(){ return store.get('userName', ''); }
-  function setUser(id, name){
-    store.set('userId', id);
-    store.set('userName', name || '');
-  }
-
-  function newUserId(){
-    // Stable random ID; not a real fingerprint, just a per-user namespace.
-    return 'u_' + (crypto.randomUUID ? crypto.randomUUID().split('-')[0] : Math.random().toString(36).slice(2,10));
-  }
+  function getUserId(){ return Auth.userId(); }
+  function getUserName(){ return Auth.name(); }
+  function setUser(){ /* identity now comes from Clerk */ }
+  function newUserId(){ return Auth.userId(); }
 
   // Singleton blob keys → stored as one JSON-string row in their own table.
   const BLOB_TABLES = {
@@ -258,9 +341,10 @@ const Cloud = (() => {
 
   // ---------- BOOT ----------
   async function init(){
+    if (!Auth.isSignedIn()) { _enabled = false; return false; }
     try {
-      // Probe: a no-op listUsers call confirms env vars are set.
-      await call('listUsers', {});
+      // ensureUser doubles as the probe: confirms auth + Airtable env vars.
+      await call('ensureUser', {});
       _enabled = true;
     } catch (err) {
       console.warn('[Cloud] disabled:', err.message);
@@ -273,20 +357,18 @@ const Cloud = (() => {
   function isEnabled(){ return _enabled === true; }
 
   // ---------- USER IDENTITY ----------
-  async function ensureUser(name){
+  async function ensureUser(){
     if (!isEnabled()) return null;
-    let id = getUserId();
-    if (!id) { id = newUserId(); }
-    const fingerprint = (navigator.userAgent || '').slice(0, 200);
-    const { user } = await call('ensureUser', { userId: id, name, fingerprint });
-    setUser(id, name);
+    const { user } = await call('ensureUser', {});
     return user;
   }
 
   async function listUsers(){
-    if (!isEnabled()) return [];
-    const { users } = await call('listUsers', {});
-    return users.map(u => ({ id: u.fields.userId, name: u.fields.name || 'Unnamed' }));
+    // Owner-only on the server; returns [] for everyone else.
+    try {
+      const { users } = await call('listUsers', {});
+      return users.map(u => ({ id: u.fields.userId, name: u.fields.name || 'Unnamed' }));
+    } catch { return []; }
   }
 
   // ---------- PULL (cloud → localStorage) ----------
@@ -442,11 +524,9 @@ const Cloud = (() => {
 // Usage in console:  window.signOut()  → reload to pick a different user.
 window.Cloud = Cloud;
 window.signOut = function(){
-  store.del('userId');
-  store.del('userName');
-  // Also wipe per-user record-id maps so the next user pulls fresh
-  Object.keys(localStorage).filter(k => k.startsWith(NS+'cloud:')).forEach(k => localStorage.removeItem(k));
-  location.reload();
+  // Wipe per-user record-id maps so the next user pulls fresh
+  try { Object.keys(localStorage).filter(k => k.startsWith(NS+'cloud:')).forEach(k => localStorage.removeItem(k)); } catch {}
+  Auth.signOut();
 };
 
 /* =====================================================================
@@ -613,23 +693,33 @@ const OCR = {
   }
 };
 
-// --- Claude Vision (Anthropic) ---
-// Identifies grocery items from photos directly — works on bottles, produce, blurry
-// shots, foreign-language labels, anywhere OCR fails. Falls back to OCR if no key set.
-//   API key is stored in localStorage under kitchenAgent:v2:anthropicKey
-//   Privacy: the request goes browser → api.anthropic.com directly. No middleman.
+// --- Claude (server-backed AI client) ---
+// SECURITY (v2): NO API keys in the browser, ever. All AI calls go through
+// /.netlify/functions/claude with the user's Clerk session; the server uses
+// the per-account encrypted Anthropic key (see Settings -> AI & account).
 const Claude = {
-  KEY: 'kitchenAgent:v2:anthropicKey',
-  MODEL: 'claude-sonnet-4-5-20250929', // current vision-capable Sonnet
-  ENDPOINT: 'https://api.anthropic.com/v1/messages',
-  getKey(){ try { return localStorage.getItem(this.KEY) || ''; } catch { return ''; } },
-  setKey(k){ try { k ? localStorage.setItem(this.KEY, k.trim()) : localStorage.removeItem(this.KEY); } catch {} },
-  isEnabled(){ return !!this.getKey(); },
+  _status: { known: false, hasKey: false, envFallback: false, last4: null, isOwner: false },
 
-  // Convert a File/Blob/dataURL to a {media_type, data} pair Anthropic's API wants.
+  async refreshStatus(){
+    if (!Auth.isSignedIn()) {
+      this._status = { known: true, hasKey: false, envFallback: false, last4: null, isOwner: false };
+      return this._status;
+    }
+    try {
+      const r = await KA_api('user-keys', { action: 'status' });
+      this._status = { known: true, hasKey: !!r.hasKey, envFallback: !!r.envFallback, last4: r.last4 || null, isOwner: !!r.isOwner, storageError: r.storageError || null };
+    } catch (e) {
+      this._status = { known: true, hasKey: false, envFallback: false, last4: null, isOwner: false, storageError: e.message };
+    }
+    return this._status;
+  },
+
+  // True when this account can run AI features (own key, or owner env fallback).
+  isEnabled(){ return !!(this._status.hasKey || this._status.envFallback); },
+
+  // Convert a File/Blob/dataURL to an Anthropic-style image block.
   async fileToImageBlock(file){
     const blob = file instanceof Blob ? file : await (await fetch(file)).blob();
-    // Resize huge images down to ~1600px so we don't waste tokens / hit payload limits.
     const resized = await this._resize(blob, 1600);
     const dataUrl = await new Promise((res, rej) => {
       const r = new FileReader();
@@ -655,47 +745,33 @@ const Claude = {
     } catch { return blob; }
   },
 
-  // Low-level message call. Throws on HTTP error with a helpful message.
-  async _call({ system, user_text, images = [], max_tokens = 600 }){
-    const key = this.getKey();
-    if (!key) throw new Error('No Anthropic API key set. Add one in Settings → API connections.');
-    const content = [];
-    for (const img of images) content.push(img);
-    if (user_text) content.push({ type:'text', text: user_text });
-    const body = {
-      model: this.MODEL,
-      max_tokens,
+  // Low-level message call, via the authenticated server proxy.
+  async _call({ system, user_text, images = [], max_tokens = 600, task = 'general' }){
+    const imgPayload = images.map(img => ({
+      base64: img.source ? img.source.data : img.base64,
+      mimeType: img.source ? img.source.media_type : (img.mimeType || 'image/jpeg'),
+    }));
+    const res = await KA_api('claude', {
+      task,
       system,
-      messages: [{ role:'user', content }],
-    };
-    const res = await fetch(this.ENDPOINT, {
-      method:'POST',
-      headers:{
-        'content-type':'application/json',
-        'x-api-key': key,
-        'anthropic-version':'2023-06-01',
-        'anthropic-dangerous-direct-browser-access':'true',
-      },
-      body: JSON.stringify(body),
+      max_tokens,
+      images: imgPayload,
+      messages: [{ role: 'user', content: user_text || '' }],
     });
-    const json = await res.json().catch(()=>({}));
-    if (!res.ok) {
-      const msg = json?.error?.message || `Claude API ${res.status}`;
-      throw new Error(msg);
-    }
-    const text = (json.content || []).filter(c => c.type==='text').map(c => c.text).join('\n').trim();
-    return { text, raw: json };
+    return { text: res.content || '', raw: res };
   },
 
-  // Identify ONE grocery / household item from a photo. Returns:
-  //   { name, brand, category, quantity_text, is_food, confidence, unit, default_expiry_days, notes }
+  _cleanJson(text){
+    return String(text || '').replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+  },
+
+  // Identify ONE grocery / household item from a photo.
   async identifyItem(file, { canonicalIngredients = [] } = {}){
     const img = await this.fileToImageBlock(file);
-    // Give Claude the list of canonical ingredient names so it can match exactly.
     const canon = canonicalIngredients.slice(0, 250).map(i => i.name).join(', ');
     const system =
       'You identify grocery, pantry, fridge, and household items from photos. ' +
-      'Respond ONLY with valid JSON — no markdown fences, no prose.';
+      'Respond ONLY with valid JSON - no markdown fences, no prose.';
     const user_text =
       'Identify the single product in this photo.\n\n' +
       'Return JSON exactly matching this schema:\n' +
@@ -705,14 +781,13 @@ const Claude = {
       '"is_food": true|false, ' +
       '"quantity_text": "size on package or empty (e.g. \\"12 oz\\", \\"1 gallon\\")", ' +
       '"unit": "best unit to track in pantry: each | lb | oz | gallon | bottle | pack | box | can", ' +
-      '"default_expiry_days": number (typical shelf life — 7 for produce, 14 for dairy, 365 for canned, etc.), ' +
+      '"default_expiry_days": number (typical shelf life - 7 for produce, 14 for dairy, 365 for canned, etc.), ' +
       '"confidence": "high | medium | low", ' +
-      '"notes": "optional 1-line note if helpful (e.g. \\"likely organic\\")"}\n\n' +
+      '"notes": "optional 1-line note if helpful"}\n\n' +
       (canon ? 'If the item matches one of these canonical ingredient names exactly, use that exact name: ' + canon + '\n\n' : '') +
       'If you cannot tell what the item is, set confidence to "low" and best-guess the name.';
-    const { text } = await this._call({ system, user_text, images:[img], max_tokens: 400 });
-    // Tolerant JSON parse — strip code fences if Claude adds them.
-    const cleaned = text.replace(/^```(?:json)?\s*/i,'').replace(/\s*```$/,'').trim();
+    const { text } = await this._call({ system, user_text, images:[img], max_tokens: 400, task: 'identify-item' });
+    const cleaned = this._cleanJson(text);
     let parsed;
     try { parsed = JSON.parse(cleaned); }
     catch { parsed = { name:'', brand:'', category:'other', is_food:true, quantity_text:'', unit:'each', default_expiry_days:14, confidence:'low', notes:'Could not parse response: '+cleaned.slice(0,80) }; }
@@ -726,60 +801,16 @@ const Claude = {
     const system = 'You identify grocery items from photos. Respond ONLY with valid JSON.';
     const user_text =
       'List every distinct grocery / household item visible in this photo. Each row should be one product, not one piece.\n\n' +
-      'Return JSON: { "items": [ { ...same shape as single-item... } ] }\n\n' +
+      'Return JSON: { "items": [ { "name":"...", "brand":"", "category":"produce|meat|dairy|grain|spice|condiment|canned|frozen|beverage|snack|bakery|household|other", "is_food":true, "quantity_text":"", "unit":"each", "default_expiry_days":14, "confidence":"high|medium|low" } ] }\n\n' +
       (canon ? 'Prefer these canonical names when they match: ' + canon : '');
-    const { text } = await this._call({ system, user_text, images:[img], max_tokens: 1200 });
-    const cleaned = text.replace(/^```(?:json)?\s*/i,'').replace(/\s*```$/,'').trim();
-    try { const parsed = JSON.parse(cleaned); return parsed.items || []; }
+    const { text } = await this._call({ system, user_text, images:[img], max_tokens: 1200, task: 'identify-items' });
+    try { const parsed = JSON.parse(this._cleanJson(text)); return parsed.items || []; }
     catch { return []; }
   },
 
-  // ── Parse a recipe from URL / pasted text / photo ──────────────────────
-  // Returns a structured recipe in the shape this app uses internally.
-  // `input` is { url?, text?, file? } — exactly one should be set.
-  async parseRecipe({ url, text, file } = {}){
-    let userBlock;
-    const images = [];
-    if (file) {
-      images.push(await this.fileToImageBlock(file));
-      userBlock = 'Extract the full recipe shown in this image. If multiple recipes are visible, pick the most prominent one.';
-    } else if (url) {
-      // Note: we send Claude the URL itself + ask it to use its training knowledge.
-      // For pages it doesn't know, the user can paste text instead. This avoids CORS-blocked fetches.
-      userBlock = `Extract the recipe at this URL (use the canonical published version): ${url}`;
-    } else if (text) {
-      userBlock = `Extract the recipe from this text:\n\n---\n${text.slice(0, 8000)}\n---`;
-    } else {
-      throw new Error('Provide url, text, or file to parseRecipe');
-    }
-    const system =
-      'You convert recipes from any format into clean structured JSON. Respond ONLY with valid JSON — no code fences.';
-    const schema =
-      '{\n' +
-      '  "name": "Recipe title",\n' +
-      '  "source": "Where it came from (cookbook name, blog name, or \\"Custom\\")",\n' +
-      '  "servings": number,\n' +
-      '  "prep_min": number,\n' +
-      '  "cook_min": number,\n' +
-      '  "ingredients": ["1 cup flour", "2 tbsp olive oil", "..."],\n' +
-      '  "steps": ["Preheat oven to 400°F.", "Combine dry ingredients...", "..."],\n' +
-      '  "tags": ["quick", "vegetarian", "one-pan", "..."],\n' +
-      '  "meal_types": ["breakfast"|"lunch"|"dinner"|"snack"],\n' +
-      '  "macros": { "calories": number, "protein": number, "carbs": number, "fat": number },\n' +
-      '  "notes": "1-line description or chef tip"\n' +
-      '}';
-    const { text: out } = await this._call({
-      system,
-      user_text: userBlock + '\n\nReturn JSON exactly matching this schema (omit fields you can\'t determine):\n' + schema,
-      images,
-      max_tokens: 2500,
-    });
-    const cleaned = out.replace(/^```(?:json)?\s*/i,'').replace(/\s*```$/,'').trim();
-    let parsed;
-    try { parsed = JSON.parse(cleaned); }
-    catch (e) { throw new Error('Could not parse recipe — try pasting the text directly. Raw: ' + cleaned.slice(0,160)); }
-    // Defaults so the rest of the app doesn't break on missing fields
-    parsed.id = 'custom_' + (parsed.name || 'recipe').toLowerCase().replace(/[^\w]+/g,'_').slice(0,40) + '_' + Date.now().toString(36);
+  // Shared post-processing so recipes from any import path have safe defaults.
+  _recipeDefaults(parsed){
+    parsed.id = parsed.id || ('custom_' + (parsed.name || 'recipe').toLowerCase().replace(/[^\w]+/g,'_').slice(0,40) + '_' + Date.now().toString(36));
     parsed.source = parsed.source || 'Custom';
     parsed.servings = parsed.servings || 2;
     parsed.prep_min = parsed.prep_min || 0;
@@ -788,19 +819,94 @@ const Claude = {
     parsed.steps = parsed.steps || [];
     parsed.tags = parsed.tags || ['custom'];
     parsed.meal_types = parsed.meal_types || ['dinner'];
-    parsed.canonical_ingredients = []; // user can map later; ok empty
+    parsed.canonical_ingredients = parsed.canonical_ingredients || [];
     parsed._custom = true;
     parsed._imported_at = new Date().toISOString();
     return parsed;
   },
 
-  // ── Parse a natural-language pantry update into structured deltas ──────
-  // Examples user might say:
-  //   "I just used two eggs and half a gallon of milk"
-  //   "Add a dozen tomatoes to the fridge"
-  //   "Used up all the rice"
-  // Returns: { actions: [{ name, delta, unit?, location? }] }
-  // delta is negative for usage, positive for additions.
+  // Parse a recipe from URL / pasted text / photo.
+  // URL + text go through the server importer (it actually FETCHES the page -
+  // no guessing from training data). Photos go through Claude vision.
+  async parseRecipe({ url, text, file } = {}){
+    if (url || (text && !file)) {
+      const { recipe } = await KA_api('import', url ? { url } : { text });
+      return this._recipeDefaults(recipe);
+    }
+    if (!file) throw new Error('Provide url, text, or file to parseRecipe');
+    const images = [await this.fileToImageBlock(file)];
+    const system = 'You convert recipes from any format into clean structured JSON. Respond ONLY with valid JSON - no code fences.';
+    const schema =
+      '{\n' +
+      '  "name": "Recipe title",\n' +
+      '  "source": "Where it came from (cookbook name, blog name, or \\"Custom\\")",\n' +
+      '  "servings": number,\n' +
+      '  "prep_min": number,\n' +
+      '  "cook_min": number,\n' +
+      '  "ingredients": ["1 cup flour", "2 tbsp olive oil", "..."],\n' +
+      '  "steps": ["Preheat oven to 400F.", "Combine dry ingredients...", "..."],\n' +
+      '  "tags": ["quick", "vegetarian", "one-pan", "..."],\n' +
+      '  "meal_types": ["breakfast"|"lunch"|"dinner"|"snack"],\n' +
+      '  "macros": { "calories": number, "protein": number, "carbs": number, "fat": number },\n' +
+      '  "notes": "1-line description or chef tip"\n' +
+      '}';
+    const { text: out } = await this._call({
+      system,
+      user_text: 'Extract the full recipe shown in this image. If multiple recipes are visible, pick the most prominent one.' +
+        '\n\nReturn JSON exactly matching this schema (omit fields you cannot determine):\n' + schema,
+      images,
+      max_tokens: 2500,
+      task: 'parse-recipe',
+    });
+    const cleaned = this._cleanJson(out);
+    let parsed;
+    try { parsed = JSON.parse(cleaned); }
+    catch (e) { throw new Error('Could not parse recipe - try pasting the text directly. Raw: ' + cleaned.slice(0,160)); }
+    return this._recipeDefaults(parsed);
+  },
+
+  // Extract recipes from PDF cookbook page images (1-3 pages per call).
+  // Returns an array of recipe objects (may be empty for non-recipe pages).
+  async parsePdfPages(imageBlocks){
+    const system = 'You extract recipes from cookbook page images. Respond ONLY with valid JSON - no code fences.';
+    const user_text =
+      'Extract EVERY complete recipe visible on these cookbook pages.\n\n' +
+      'Return JSON: { "recipes": [ { "name":"...", "servings":4, "prep_min":15, "cook_min":30, ' +
+      '"ingredients":["2 cups flour","..."], "steps":["..."], "tags":["..."], ' +
+      '"meal_types":["dinner"], "macros":{"calories":0,"protein":0,"carbs":0,"fat":0}, "source_page": <page number if visible> } ] }\n\n' +
+      'Rules:\n' +
+      '- ingredients: keep EXACT measurements from the page. Fix obvious OCR/layout damage (merged columns, broken words).\n' +
+      '- Skip partial recipes that continue onto a page you cannot see; include them only if the visible part is complete enough to cook from.\n' +
+      '- If no recipes are visible, return { "recipes": [] }.';
+    const { text } = await this._call({ system, user_text, images: imageBlocks, max_tokens: 4000, task: 'recipe-pdf-page' });
+    try {
+      const parsed = JSON.parse(this._cleanJson(text));
+      return (parsed.recipes || []).map(r => this._recipeDefaults(r));
+    } catch { return []; }
+  },
+
+  // Extract line items from a receipt photo (much better than OCR on crumpled thermal paper).
+  // Returns { store_guess, items: [{ raw_name, clean_name, qty, unit, price, category }] }
+  async receiptExtract(file){
+    const img = await this.fileToImageBlock(file);
+    const system = 'You read grocery receipts from photos. Respond ONLY with valid JSON.';
+    const user_text =
+      'Read this receipt and extract every purchased item.\n\n' +
+      'Return JSON: { "store_guess": "walmart|aldi|publix|kroger|target|costco|other or the printed store name", ' +
+      '"items": [ { "raw_name": "text as printed (e.g. GV WHL MLK)", "clean_name": "expanded name (e.g. Great Value Whole Milk)", ' +
+      '"qty": <number, default 1>, "unit": "each|lb|oz|...", "price": <line total in dollars>, ' +
+      '"category": "produce|meat|dairy|grain|spice|condiment|canned|frozen|beverage|snack|bakery|household|other" } ] }\n\n' +
+      'Rules:\n' +
+      '- Skip tax, subtotal, total, coupons, deposits, and payment lines.\n' +
+      '- Weight-priced lines (e.g. 2.1 lb @ $1.99/lb): qty = weight, unit = lb, price = line total.\n' +
+      '- Expand store abbreviations into real product names in clean_name.\n' +
+      '- If the image is not a receipt, return { "store_guess": "", "items": [] }.';
+    const { text } = await this._call({ system, user_text, images:[img], max_tokens: 2400, task: 'receipt-extract' });
+    try { return JSON.parse(this._cleanJson(text)); }
+    catch { return { store_guess: '', items: [] }; }
+  },
+
+  // Parse a natural-language pantry update into structured deltas.
   async parsePantryUpdate(text, { pantryItems = [], canonicalIngredients = [] } = {}){
     const pantryHint = pantryItems.slice(0, 30).map(p => `${p.name} (${p.qty} ${p.unit||''} in ${p.location||'pantry'})`).join(', ');
     const canonHint = canonicalIngredients.slice(0, 150).map(i => i.name).join(', ');
@@ -814,38 +920,34 @@ const Claude = {
       (canonHint ? 'CANONICAL NAMES: ' + canonHint + '\n\n' : '') +
       'For "used up all", set delta to a large negative number like -999. For "a dozen", use 12. For "half", use 0.5. ' +
       'If no quantity is given but the item is used, assume delta -1; if added, +1.';
-    const { text: out } = await this._call({ system, user_text, max_tokens: 600 });
-    const cleaned = out.replace(/^```(?:json)?\s*/i,'').replace(/\s*```$/,'').trim();
-    try { return JSON.parse(cleaned); } catch { return { actions: [] }; }
+    const { text: out } = await this._call({ system, user_text, max_tokens: 600, task: 'pantry-update' });
+    try { return JSON.parse(this._cleanJson(out)); } catch { return { actions: [] }; }
   },
 
-  // ── Refresh wholesale grocery prices for an ingredient list ────────────
-  // Returns: { results: [{ ingredient_id, store_id, pack_size, pack_unit, pack_price, uses_per_pack, sale_pack_price? }] }
+  // Refresh wholesale grocery prices for an ingredient list (AI estimates).
   async refreshPrices({ ingredients = [], stores = [], region = '' } = {}){
     if (!ingredients.length || !stores.length) return { results: [] };
-    // Trim payload — Claude doesn't need full ingredient objects.
     const ingList = ingredients.slice(0, 200).map(i => ({ id: i.id, name: i.name, unit: i.default_unit }));
-    const storeList = stores.map(s => ({ id: s.id, chain: s.chain }));
+    const storeList = stores.map(st => ({ id: st.id, chain: st.chain }));
     const system =
-      'You are a US grocery-price researcher. Return realistic 2026 retail pack prices for the user\'s region, ' +
-      'using your training knowledge of each chain\'s typical pricing. Respond ONLY with valid JSON — no markdown.';
+      'You are a US grocery-price researcher. Return realistic current retail pack prices for the user region, ' +
+      'using your training knowledge of each chain typical pricing. These are ESTIMATES for ranking stores. Respond ONLY with valid JSON - no markdown.';
     const user_text =
       `Region: ${region || 'United States, average pricing'}\n\n` +
       `STORES: ${JSON.stringify(storeList)}\n\n` +
       `INGREDIENTS: ${JSON.stringify(ingList)}\n\n` +
-      `For each (ingredient, store) pair, return the realistic SHOPPING PACK price the user would actually pay at checkout — ` +
+      `For each (ingredient, store) pair, return the realistic SHOPPING PACK price the user would actually pay at checkout - ` +
       `not a per-tablespoon estimate. For example sesame oil is sold as an 8 fl oz bottle for ~$5-7, not $1.\n\n` +
       `Return JSON: { "results": [ { "ingredient_id":"...", "store_id":"...", ` +
       `"pack_size": <number>, "pack_unit": "oz|lb|gal|each|pack|bottle|box|can", ` +
-      `"pack_price": <number>, "uses_per_pack": <int — how many typical recipe uses one pack covers>, ` +
+      `"pack_price": <number>, "uses_per_pack": <int - how many typical recipe uses one pack covers>, ` +
       `"sale_pack_price": <number or null> } ] }\n\n` +
-      `Be conservative — only include pairs where you have a real estimate. Skip pairs you can't confidently price.`;
-    const { text } = await this._call({ system, user_text, max_tokens: 6000 });
-    const cleaned = text.replace(/^```(?:json)?\s*/i,'').replace(/\s*```$/,'').trim();
-    try { return JSON.parse(cleaned); } catch { return { results: [] }; }
+      `Be conservative - only include pairs where you have a real estimate. Skip pairs you can't confidently price.`;
+    const { text } = await this._call({ system, user_text, max_tokens: 6000, task: 'price-refresh' });
+    try { return JSON.parse(this._cleanJson(text)); } catch { return { results: [] }; }
   },
 
-  // ── Suggest recipes given current pantry + cooking history ─────────────
+  // Suggest recipes given current pantry + cooking history.
   async suggestRecipes({ pantryItems = [], recentlyCooked = [], dietary = [], n = 3 } = {}){
     const pantry = pantryItems.slice(0, 80).map(p => `${p.name} (${p.qty} ${p.unit||''})`).join(', ');
     const recent = recentlyCooked.slice(0, 8).join(', ');
@@ -856,13 +958,12 @@ const Claude = {
       'Prefer recipes that use ingredients about to expire. Avoid anything I cooked in the last week.\n\n' +
       'PANTRY: ' + pantry + '\n' +
       (recent ? 'RECENTLY COOKED (avoid): ' + recent + '\n' : '') +
-      (dietary?.length ? 'DIETARY RESTRICTIONS (strict): ' + dietary.join(', ') + '\n' : '') +
+      (dietary && dietary.length ? 'DIETARY RESTRICTIONS (strict): ' + dietary.join(', ') + '\n' : '') +
       '\nReturn JSON: { "suggestions": [ { "name": "...", "why": "1 sentence pitch using their pantry", ' +
       '"missing_items": ["..."], "prep_min": <int>, "cook_min": <int>, "servings": <int>, ' +
       '"steps": ["...","..."], "ingredients": ["..."] } ] }';
-    const { text } = await this._call({ system, user_text, max_tokens: 2500 });
-    const cleaned = text.replace(/^```(?:json)?\s*/i,'').replace(/\s*```$/,'').trim();
-    try { return JSON.parse(cleaned).suggestions || []; } catch { return []; }
+    const { text } = await this._call({ system, user_text, max_tokens: 2500, task: 'suggest' });
+    try { return JSON.parse(this._cleanJson(text)).suggestions || []; } catch { return []; }
   },
 };
 
@@ -1444,79 +1545,131 @@ function reducer(state, action){
 /* =====================================================================
    USER PICKER — first-run identity selection
    ===================================================================== */
-function UserPicker({ onChosen }){
-  const [users, setUsers] = useState(null);
-  const [name, setName] = useState('');
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState(null);
-
-  useEffect(() => {
-    Cloud.listUsers()
-      .then(u => setUsers(u))
-      .catch(e => { setError(e.message); setUsers([]); });
+function UserPicker(){
+  // Clerk sign-in gate. On successful sign-in Clerk's listener reloads the app.
+  const ref = React.useRef(null);
+  const [state, setState] = React.useState('loading'); // loading | ready | unconfigured | failed
+  React.useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      if (!Auth.configured()) { if (!cancelled) setState('unconfigured'); return; }
+      const clerk = await Auth.load();
+      if (cancelled) return;
+      if (!clerk) { setState('failed'); return; }
+      setState('ready');
+      setTimeout(() => { if (ref.current) Auth.mountSignIn(ref.current); }, 0);
+    })();
+    return () => { cancelled = true; };
   }, []);
-
-  const createNew = async () => {
-    if (!name.trim()) { setError('Enter a name'); return; }
-    setLoading(true); setError(null);
-    try {
-      const id = Cloud.newUserId();
-      await onChosen(id, name.trim());
-    } catch (e) {
-      setError(e.message);
-      setLoading(false);
-    }
-  };
-
-  const pickExisting = async (u) => {
-    setLoading(true); setError(null);
-    try { await onChosen(u.id, u.name); }
-    catch (e) { setError(e.message); setLoading(false); }
-  };
 
   return (
     <div style={{minHeight:'100vh', background:'#f9fafb', display:'flex', alignItems:'center', justifyContent:'center', padding:'1.5rem'}}>
-      <div style={{background:'#fff', borderRadius:'1rem', boxShadow:'0 4px 24px rgba(0,0,0,0.08)', padding:'2rem', maxWidth:'420px', width:'100%'}}>
-        <h1 style={{fontSize:'1.5rem', fontWeight:700, marginBottom:'0.25rem'}}>Welcome to Kitchen Agent</h1>
-        <p style={{color:'#6b7280', fontSize:'0.9rem', marginBottom:'1.5rem'}}>Pick who you are so your pantry, plan, and recipes sync to your account.</p>
-
-        {users === null && <div style={{color:'#6b7280'}}>Loading…</div>}
-
-        {users && users.length > 0 && (
-          <div style={{marginBottom:'1.5rem'}}>
-            <div style={{fontSize:'0.85rem', fontWeight:600, color:'#374151', marginBottom:'0.5rem'}}>Existing users</div>
-            <div style={{display:'flex', flexDirection:'column', gap:'0.5rem'}}>
-              {users.map(u => (
-                <button key={u.id} onClick={() => pickExisting(u)} disabled={loading}
-                  style={{textAlign:'left', padding:'0.75rem 1rem', border:'1px solid #e5e7eb', borderRadius:'0.5rem', background:'#fff', cursor:'pointer', fontSize:'0.95rem'}}>
-                  {u.name}
-                </button>
-              ))}
-            </div>
-            <div style={{margin:'1.25rem 0 0.75rem', textAlign:'center', color:'#9ca3af', fontSize:'0.8rem'}}>or create new</div>
+      <div style={{maxWidth:'440px', width:'100%'}}>
+        <div style={{textAlign:'center', marginBottom:'1.25rem'}}>
+          <div style={{fontSize:'2.5rem'}}>🍳</div>
+          <h1 style={{fontSize:'1.5rem', fontWeight:700, margin:'0.25rem 0'}}>Kitchen Agent</h1>
+          <p style={{color:'#6b7280', fontSize:'0.9rem'}}>Sign in so your pantry, plan, and recipes sync to your account.</p>
+        </div>
+        {state === 'loading' && <div style={{textAlign:'center', color:'#6b7280'}}>Loading sign-in…</div>}
+        {state === 'ready' && <div ref={ref}/>}
+        {state === 'failed' && (
+          <div style={{background:'#fef2f2', color:'#991b1b', borderRadius:'0.75rem', padding:'1rem', fontSize:'0.9rem'}}>
+            Couldn't load the sign-in service. Check your network and reload.
           </div>
         )}
-
-        {users && (
-          <>
-            <input
-              type="text" value={name} onChange={e => setName(e.target.value)}
-              placeholder="Your name (e.g. Tanner)" disabled={loading}
-              onKeyDown={e => { if (e.key === 'Enter') createNew(); }}
-              style={{width:'100%', padding:'0.75rem 1rem', border:'1px solid #d1d5db', borderRadius:'0.5rem', fontSize:'0.95rem', marginBottom:'0.75rem', boxSizing:'border-box'}}
-            />
-            <button onClick={createNew} disabled={loading || !name.trim()}
-              style={{width:'100%', padding:'0.75rem', background:'#059669', color:'#fff', border:'none', borderRadius:'0.5rem', fontSize:'0.95rem', fontWeight:600, cursor: loading ? 'wait' : 'pointer', opacity: (!name.trim() || loading) ? 0.5 : 1}}>
-              {loading ? 'Setting up…' : 'Continue'}
-            </button>
-          </>
+        {state === 'unconfigured' && (
+          <div style={{background:'#fffbeb', color:'#92400e', borderRadius:'0.75rem', padding:'1rem', fontSize:'0.85rem'}}>
+            <strong>Setup needed:</strong> add your Clerk publishable key to <code>KA_CONFIG.CLERK_PUBLISHABLE_KEY</code> near the top of index.html
+            (get it at dashboard.clerk.com → API Keys), and set <code>CLERK_SECRET_KEY</code> in Netlify env vars.
+          </div>
         )}
-
-        {error && <div style={{marginTop:'1rem', padding:'0.75rem', background:'#fef2f2', color:'#991b1b', borderRadius:'0.5rem', fontSize:'0.85rem'}}>{error}</div>}
       </div>
     </div>
   );
 }
+
+/* ─────────────────────────────────────────────────────────────────────────
+   ACCOUNT AI KEY PANEL — the ONLY UI that touches an Anthropic key.
+   The key is sent once over HTTPS to /user-keys, validated, encrypted
+   (AES-256-GCM) server-side, and never returned to any browser again.
+   ───────────────────────────────────────────────────────────────────────── */
+function AccountKeyPanel({ compact }){
+  const [st, setSt] = useState({ loading: true });
+  const [keyVal, setKeyVal] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState(null); // {tone:'ok'|'err', text}
+
+  const refresh = async () => {
+    if (!Auth.isSignedIn()) { setSt({ loading:false, signedOut:true }); return; }
+    try {
+      const r = await KA_api('user-keys', { action: 'status' });
+      setSt({ loading:false, ...r });
+      Claude._status = { known:true, hasKey: !!r.hasKey, envFallback: !!r.envFallback, last4: r.last4 || null, isOwner: !!r.isOwner };
+    } catch (e) {
+      setSt({ loading:false, error: e.message });
+    }
+  };
+  useEffect(() => { refresh(); }, []);
+
+  const saveKey = async () => {
+    if (!keyVal.trim()) return;
+    setBusy(true); setMsg(null);
+    try {
+      const r = await KA_api('user-keys', { action: 'set', anthropicKey: keyVal.trim() });
+      setMsg({ tone:'ok', text: 'Key verified & encrypted on your account (…' + r.last4 + '). It will never be shown again.' });
+      setKeyVal('');
+      await refresh();
+    } catch (e) {
+      setMsg({ tone:'err', text: e.message });
+    } finally { setBusy(false); }
+  };
+
+  const removeKey = async () => {
+    if (!confirm('Remove the AI key from your account? AI features will stop working until you add one again.')) return;
+    setBusy(true); setMsg(null);
+    try { await KA_api('user-keys', { action: 'delete' }); setMsg({ tone:'ok', text:'Key removed.' }); await refresh(); }
+    catch (e) { setMsg({ tone:'err', text: e.message }); }
+    finally { setBusy(false); }
+  };
+
+  if (st.loading) return <div className="text-sm text-stone-500">Checking account…</div>;
+  if (st.signedOut) return (
+    <div className="text-sm text-stone-600">
+      <Button onClick={() => Auth.openSignIn()}>Sign in</Button>
+      <span className="ml-2">Sign in to connect your AI key.</span>
+    </div>
+  );
+
+  return (
+    <div className="space-y-3">
+      <div className="flex items-center gap-2 flex-wrap">
+        <label className="text-sm font-medium">Your AI key (Anthropic)</label>
+        {st.hasKey
+          ? <Badge tone="leaf">connected · …{st.last4}</Badge>
+          : st.envFallback
+            ? <Badge tone="leaf">owner test key active</Badge>
+            : <Badge tone="warn">not connected</Badge>}
+      </div>
+      <div className="text-xs text-stone-500">
+        AI features (photo identification, meal planning, recipe import, voice updates) run on
+        <strong> your own</strong> Anthropic API key. It's validated once, encrypted, and stored on your
+        account — never in this browser, never visible to anyone (including other accounts).
+      </div>
+      {st.error && <div className="text-xs text-red-600">Server: {st.error}</div>}
+      <div className="flex gap-2 items-start flex-wrap">
+        <Input type="password" value={keyVal} onChange={e=>{ setKeyVal(e.target.value); setMsg(null); }}
+          placeholder={st.hasKey ? 'Paste a new key to replace…' : 'sk-ant-api03-…'} className="flex-1 min-w-[220px]"/>
+        <Button onClick={saveKey} disabled={busy || !keyVal.trim()}>{busy ? 'Verifying…' : (st.hasKey ? 'Replace key' : 'Connect key')}</Button>
+        {st.hasKey && <Button variant="outline" onClick={removeKey} disabled={busy}>Remove</Button>}
+      </div>
+      <div className="flex items-center gap-3 flex-wrap">
+        <a className="text-xs text-brand-600 hover:underline" href="https://console.anthropic.com/settings/keys" target="_blank">Get an Anthropic API key →</a>
+        {msg && <span className={'text-xs ' + (msg.tone==='ok' ? 'text-leaf-700' : 'text-red-600')}>{msg.tone==='ok'?'✓ ':'✗ '}{msg.text}</span>}
+      </div>
+    </div>
+  );
+}
+window.KA_AccountKeyPanel = AccountKeyPanel;
 
 /* ─────────────────────────────────────────────────────────────────────────
    ONBOARDING WIZARD — three-step first-run flow.
@@ -1525,35 +1678,8 @@ function UserPicker({ onChosen }){
 function OnboardingWizard({ onDone }){
   const { data, state } = useApp();
   const [step, setStep] = useState(0);
-  const [name, setName] = useState(state.profile.name || '');
-  const [apiKey, setApiKey] = useState(Claude.getKey());
-  const [keyState, setKeyState] = useState({ state:'idle', msg:'' });
+  const [name, setName] = useState(state.profile.name || Auth.name() || '');
   const [stores, setStores] = useState(new Set(state.profile.preferred_stores || []));
-  const [skipping, setSkipping] = useState(false);
-
-  const testKey = async () => {
-    if (!apiKey.trim()) return;
-    Claude.setKey(apiKey);
-    setKeyState({ state:'testing', msg:'Testing…' });
-    try {
-      const res = await fetch(Claude.ENDPOINT, {
-        method:'POST',
-        headers:{
-          'content-type':'application/json',
-          'x-api-key': apiKey,
-          'anthropic-version':'2023-06-01',
-          'anthropic-dangerous-direct-browser-access':'true',
-        },
-        body: JSON.stringify({ model: Claude.MODEL, max_tokens: 10, messages:[{ role:'user', content:'ok' }] }),
-      });
-      if (!res.ok) {
-        const j = await res.json().catch(()=>({}));
-        setKeyState({ state:'err', msg: j?.error?.message || `HTTP ${res.status}` });
-        return;
-      }
-      setKeyState({ state:'ok', msg:'Connected ✓' });
-    } catch (e) { setKeyState({ state:'err', msg: e.message }); }
-  };
 
   const toggleStore = (id) => {
     const next = new Set(stores);
@@ -1562,7 +1688,6 @@ function OnboardingWizard({ onDone }){
   };
 
   const finish = () => {
-    if (apiKey && apiKey !== Claude.getKey()) Claude.setKey(apiKey);
     onDone({ name: name || 'Cook', preferred_stores: Array.from(stores) });
   };
 
@@ -1600,30 +1725,14 @@ function OnboardingWizard({ onDone }){
               <div className="text-5xl mb-3">✨</div>
               <h2 className="font-display text-2xl">Unlock the AI features</h2>
               <p className="text-sm text-stone-600 mt-2">
-                Add your Anthropic API key to enable voice-to-pantry, photo item identification,
-                recipe import from any URL, "what can I cook?", and realistic store prices.
+                Connect your Anthropic API key to enable meal planning, photo item identification,
+                recipe import from any URL or PDF, voice-to-pantry, and "what can I cook?".
               </p>
             </div>
-            <div>
-              <label className="text-xs text-stone-500 uppercase tracking-wide">Anthropic API key</label>
-              <Input type="password" value={apiKey} onChange={e => { setApiKey(e.target.value); setKeyState({state:'idle',msg:''}); }} placeholder="sk-ant-api03-…" className="mt-1"/>
-              <div className="flex items-center gap-2 mt-2 flex-wrap">
-                <Button variant="outline" onClick={testKey} disabled={!apiKey.trim() || keyState.state==='testing'} className="text-xs px-3">
-                  {keyState.state==='testing' ? 'Testing…' : 'Test'}
-                </Button>
-                <a className="text-xs text-brand-600 hover:underline" href="https://console.anthropic.com/settings/keys" target="_blank">Get a key →</a>
-                {keyState.state==='ok'  && <span className="text-xs text-leaf-700">✓ {keyState.msg}</span>}
-                {keyState.state==='err' && <span className="text-xs text-red-600">✗ {keyState.msg}</span>}
-              </div>
-              <p className="text-[11px] text-stone-500 mt-3">
-                Stored only in your browser. Requests go directly to Anthropic's API.
-              </p>
-            </div>
+            <AccountKeyPanel compact/>
             <div className="flex gap-2">
               <Button variant="outline" onClick={back} className="flex-1 justify-center">Back</Button>
-              <Button onClick={next} className="flex-1 justify-center">
-                {apiKey.trim() ? 'Next →' : 'Skip for now →'}
-              </Button>
+              <Button onClick={next} className="flex-1 justify-center">Next →</Button>
             </div>
           </div>
         )}
@@ -1679,20 +1788,24 @@ function App({data: initialData}){
   useEffect(() => {
     let cancelled = false;
     (async () => {
+      // 1. Clerk first — everything server-side needs a session.
+      await Auth.load();
+      if (cancelled) return;
+      if (Auth.configured() && !Auth.isSignedIn()) {
+        setNeedsUser(true); // show the sign-in gate
+        return;
+      }
+      // 2. Account status (per-user AI key) — non-blocking on failure.
+      Claude.refreshStatus().catch(()=>{});
+      // 3. Cloud sync.
       const ok = await Cloud.init();
       if (cancelled) return;
       if (!ok) {
-        // Airtable disabled (no env vars or offline) — proceed local-only.
+        // Airtable disabled (no env vars, signed-out local mode, or offline).
         setCloudReady(true);
         return;
       }
-      // Need a user identity before we can pull/push.
-      if (!Cloud.getUserId()) {
-        setNeedsUser(true);
-        return; // wait for user to pick/create identity
-      }
       try {
-        await Cloud.ensureUser(Cloud.getUserName());
         await Cloud.pullAll();
         // Reload state from (possibly updated) localStorage
         dispatch({ type: 'RESET', state: initialState(data) });
@@ -1703,20 +1816,6 @@ function App({data: initialData}){
     })();
     return () => { cancelled = true; };
   }, []);
-
-  // After user picks identity, finish boot
-  const onUserChosen = async (userId, userName) => {
-    Cloud.setUser(userId, userName);
-    setNeedsUser(false);
-    try {
-      await Cloud.ensureUser(userName);
-      await Cloud.pullAll();
-      dispatch({ type: 'RESET', state: initialState(data) });
-    } catch (e) {
-      console.warn('[Cloud] post-pick pull failed:', e.message);
-    }
-    setCloudReady(true);
-  };
 
   // --- localStorage writes (existing) + cloud push (new) ---
   // Bridge: vanilla-JS Claude modal can write to localStorage and dispatch this event
@@ -1765,7 +1864,7 @@ function App({data: initialData}){
   const api = { state, setKey, go, view, viewArg, dispatch, notify, data };
 
   if (needsUser) {
-    return <UserPicker onChosen={onUserChosen} />;
+    return <UserPicker/>;
   }
 
   // First-run onboarding gate — until the user is marked as onboarded.
@@ -2986,7 +3085,7 @@ function MealPlan(){
               <div className="text-sm text-stone-600 mt-0.5">
                 Claude builds a 7-day plan using your saved preferences, budget, and pantry. One tap.
               </div>
-              <Button variant="leaf" onClick={autoPlanClick} disabled={aiPlanning || !Claude.isEnabled()} className="mt-3">
+              <Button variant="leaf" onClick={autoPlanClick} disabled={aiPlanning} className="mt-3">
                 <Icon name="spark" cls="w-4 h-4"/>{aiPlanning ? 'Planning…' : 'Plan my week'}
               </Button>
               {!Claude.isEnabled() && (
@@ -6880,63 +6979,8 @@ function Pantry(){
   );
 }
 
-function PantryEmailGate() {
-  const [email, setEmail] = React.useState(() => {
-    try { return localStorage.getItem('kitchenAgent:v2:userEmail') || ''; } catch { return ''; }
-  });
-  const [input, setInput] = React.useState('');
-  const [error, setError] = React.useState('');
+K.Pantry = Pantry; // auth handled globally by Clerk at app boot
 
-  if (email) return <Pantry/>;
-
-  const submit = () => {
-    const trimmed = input.trim().toLowerCase();
-    const valid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed);
-    if (!valid) { setError('Please enter a valid email address'); return; }
-    try {
-      localStorage.setItem('kitchenAgent:v2:userEmail', trimmed);
-    } catch {}
-    setEmail(trimmed);
-  };
-
-  return (
-    <div className="space-y-6 fade-in max-w-md mx-auto">
-      <div>
-        <h1 className="font-display text-3xl md:text-4xl">Pantry</h1>
-        <p className="text-sm text-stone-600 mt-1">Track what's in your kitchen.</p>
-      </div>
-      <Card className="space-y-4">
-        <div className="flex items-center gap-3">
-          <div className="w-12 h-12 rounded-full bg-brand-50 text-brand-600 flex items-center justify-center text-2xl">🔒</div>
-          <div>
-            <div className="font-medium">Sign in to use the pantry</div>
-            <div className="text-xs text-stone-500">Your pantry, scans, and meal history get tied to your email so they sync across devices.</div>
-          </div>
-        </div>
-        <div>
-          <label className="text-xs text-stone-500 uppercase tracking-wide">Email address</label>
-          <Input
-            type="email"
-            placeholder="you@example.com"
-            value={input}
-            onChange={e => { setInput(e.target.value); setError(''); }}
-            onKeyDown={e => { if (e.key === 'Enter') submit(); }}
-            autoFocus
-          />
-          {error && <div className="text-xs text-red-600 mt-1">{error}</div>}
-        </div>
-        <Button onClick={submit} className="w-full">
-          <Icon name="check" cls="w-4 h-4"/>Continue
-        </Button>
-        <p className="text-[11px] text-stone-400 text-center">
-          We use this only to identify your pantry data. No marketing, no spam.
-        </p>
-      </Card>
-    </div>
-  );
-}
-
-K.Pantry = PantryEmailGate;
 </script>
 
 <!-- =============== SCAN ITEM (BARCODE + PHOTO) =============== -->
@@ -8288,10 +8332,7 @@ function Settings(){
   const { state, setKey, data, notify, go } = useApp();
   const [form, setForm] = useState(state.profile);
   const [theme, setTheme] = useState(() => Theme.get());
-  const [instKey, setInstKey] = useState(Instacart.getKey());
-  const [wmKey, setWmKey] = useState(Walmart.getKey());
-  const [claudeKey, setClaudeKey] = useState(Claude.getKey());
-  const [claudeTest, setClaudeTest] = useState({ state:'idle', msg:'' }); // idle | testing | ok | err
+  const aiReady = Claude.isEnabled(); // per-account key, managed by AccountKeyPanel
   const [priceRefresh, setPriceRefresh] = useState({ state:'idle', msg:'', updated: 0 });
   const overrideCount = (() => {
     try { return Object.values(JSON.parse(localStorage.getItem(Pricing.KEY) || '{}')).reduce((n,o)=>n+Object.keys(o||{}).length,0); }
@@ -8300,16 +8341,13 @@ function Settings(){
 
   const save = () => {
     setKey('profile', form);
-    Instacart.setKey(instKey);
-    Walmart.setKey(wmKey);
-    Claude.setKey(claudeKey);
     notify('Settings saved', 'success');
   };
 
   // Refresh pack prices for every ingredient at the user's preferred stores.
   const refreshPricesNow = async () => {
     if (!Claude.isEnabled()) {
-      notify('Add an Anthropic API key first', 'error');
+      notify('Connect your AI key first (AI & account section above)', 'error');
       return;
     }
     const prefIds = new Set((form.preferred_stores || []).length ? form.preferred_stores : data.stores.map(s=>s.id));
@@ -8338,37 +8376,6 @@ function Settings(){
     Pricing.clearAll();
     setPriceRefresh({ state:'idle', msg:'', updated: 0 });
     notify('Price overrides cleared', 'success');
-  };
-
-  const testClaudeKey = async () => {
-    Claude.setKey(claudeKey); // persist so the test uses what's in the field right now
-    setClaudeTest({ state:'testing', msg:'Calling Claude…' });
-    try {
-      // Tiny no-image call just to confirm the key + network works.
-      const res = await fetch(Claude.ENDPOINT, {
-        method:'POST',
-        headers:{
-          'content-type':'application/json',
-          'x-api-key': claudeKey,
-          'anthropic-version':'2023-06-01',
-          'anthropic-dangerous-direct-browser-access':'true',
-        },
-        body: JSON.stringify({
-          model: Claude.MODEL,
-          max_tokens: 10,
-          messages:[{ role:'user', content:'Reply with the single word: ok' }]
-        }),
-      });
-      const json = await res.json().catch(()=>({}));
-      if (!res.ok) {
-        const msg = json?.error?.message || `HTTP ${res.status}`;
-        setClaudeTest({ state:'err', msg });
-        return;
-      }
-      setClaudeTest({ state:'ok', msg:'Connected. Photo identification is ready.' });
-    } catch (e) {
-      setClaudeTest({ state:'err', msg: e.message });
-    }
   };
 
   const toggleStore = (sid) => {
@@ -8620,41 +8627,28 @@ function Settings(){
         <Card>
           <div className="space-y-4">
             <div>
-              <div className="flex items-center gap-2 flex-wrap">
-                <label className="text-sm font-medium">Anthropic (Claude vision)</label>
-                <Badge tone={claudeKey?'leaf':'stone'}>{claudeKey?'connected':'OCR fallback'}</Badge>
+              <AccountKeyPanel/>
+              <div className="flex items-center gap-2 mt-3 flex-wrap">
+                <Button variant="outline" onClick={async ()=>{
+                  try {
+                    await window.KA_claude({ task:'substitution', max_tokens: 12, messages:[{ role:'user', content:'Reply with the single word: ok' }] });
+                    notify('AI connection working ✓', 'success');
+                  } catch (e) { notify('AI test failed: ' + e.message, 'error'); }
+                }}>Test AI connection</Button>
+                <span className="text-[11px] text-stone-500">Runs a tiny request through your account.</span>
+              </div>
+            </div>
+            <div className="pt-4 border-t border-stone-100">
+              <div className="flex items-center gap-2">
+                <label className="text-sm font-medium">Instacart</label>
+                <Badge tone="stone">configured on the server</Badge>
               </div>
               <div className="text-xs text-stone-500 mt-1">
-                Paste your Anthropic API key to enable Claude vision for photo-of-item scanning.
-                Without it, the app uses Tesseract OCR (free, in-browser, less accurate on bottles/produce).
-                The key is stored in your browser only — requests go directly to api.anthropic.com.
+                The one-click Instacart handoff runs server-side. The operator sets <code className="bg-stone-100 px-1 rounded">INSTACART_API_KEY</code>
+                (Instacart Developer Platform) in Netlify env vars — no key needed here. Without it, the shopping list
+                falls back to a copyable list + storefront link.
               </div>
-              <Input type="password" value={claudeKey} onChange={e=>{setClaudeKey(e.target.value); setClaudeTest({state:'idle',msg:''});}} placeholder="sk-ant-api03-..." className="mt-2"/>
-              <div className="flex gap-2 mt-2 flex-wrap">
-                <Button variant="outline" onClick={testClaudeKey} disabled={!claudeKey || claudeTest.state==='testing'}>
-                  {claudeTest.state==='testing' ? 'Testing…' : 'Test connection'}
-                </Button>
-                <a className="text-xs text-brand-600 hover:underline self-center" href="https://console.anthropic.com/settings/keys" target="_blank">Get API key →</a>
-              </div>
-              {claudeTest.state==='ok'  && <div className="text-xs text-leaf-700 mt-2 flex items-center gap-1">✓ {claudeTest.msg}</div>}
-              {claudeTest.state==='err' && <div className="text-xs text-red-600 mt-2 flex items-center gap-1">✗ {claudeTest.msg}</div>}
-            </div>
-            <div className="pt-4 border-t border-stone-100">
-              <div className="flex items-center gap-2">
-                <label className="text-sm font-medium">Instacart Developer Platform</label>
-                <Badge tone={instKey?'leaf':'stone'}>{instKey?'connected':'fallback mode'}</Badge>
-              </div>
-              <div className="text-xs text-stone-500 mt-1">Paste your Instacart API key to enable persistent recipe URLs. Without a key we generate search URLs (still works).</div>
-              <Input value={instKey} onChange={e=>setInstKey(e.target.value)} placeholder="keys.xxxxxxxxxxxxxxxxxxxxxxxx" className="mt-2"/>
-              <a className="text-xs text-brand-600 hover:underline mt-1 inline-block" href="https://www.instacart.com/company/business/developers" target="_blank">Get API key →</a>
-            </div>
-            <div className="pt-4 border-t border-stone-100">
-              <div className="flex items-center gap-2">
-                <label className="text-sm font-medium">Walmart OAuth (optional)</label>
-                <Badge tone="stone">deep-link works without key</Badge>
-              </div>
-              <div className="text-xs text-stone-500 mt-1">Walmart's Recipe API requires partnership approval. The default deep-link cart URL works without this.</div>
-              <Input value={wmKey} onChange={e=>setWmKey(e.target.value)} placeholder="client_id (optional)" className="mt-2"/>
+              <a className="text-xs text-brand-600 hover:underline mt-1 inline-block" href="https://docs.instacart.com/developer_platform_api/" target="_blank">Instacart Developer Platform →</a>
             </div>
             <div className="pt-4 border-t border-stone-100">
               <label className="text-sm font-medium">Open Food Facts</label>
@@ -8773,7 +8767,7 @@ function Settings(){
             {priceRefresh.state==='err'  && <Badge tone="red">error</Badge>}
           </div>
           <div className="flex gap-2 flex-wrap">
-            <Button onClick={refreshPricesNow} disabled={!claudeKey || priceRefresh.state==='busy'}>
+            <Button onClick={refreshPricesNow} disabled={!aiReady || priceRefresh.state==='busy'}>
               <Icon name="refresh" cls={'w-4 h-4 '+(priceRefresh.state==='busy'?'animate-spin':'')}/>
               {priceRefresh.state==='busy' ? 'Refreshing…' : 'Refresh prices with Claude'}
             </Button>
@@ -8782,8 +8776,8 @@ function Settings(){
           {priceRefresh.msg && (
             <div className={'text-xs mt-2 '+(priceRefresh.state==='err'?'text-red-600':'text-stone-600')}>{priceRefresh.msg}</div>
           )}
-          {!claudeKey && (
-            <p className="text-[11px] text-amber-700 mt-2">Add an Anthropic API key above to enable price refresh.</p>
+          {!aiReady && (
+            <p className="text-[11px] text-amber-700 mt-2">Connect your AI key above to enable price refresh.</p>
           )}
         </Card>
       </Section>
@@ -9241,27 +9235,13 @@ Respond with ONLY a JSON object — no markdown fences:
 /* v11: real-time price lookup via /.netlify/functions/prices */
 window.KA_priceLookup = async function(ingredient, opts = {}) {
   try {
-    const res = await fetch('/.netlify/functions/prices', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ingredient, stores: opts.stores || ['kroger','walmart','serpapi'], locationId: opts.locationId, zip: opts.zip }),
-    });
-    if (!res.ok) return null;
-    return await res.json();
+    return await window.KA_api('prices', { ingredient, stores: opts.stores || ['kroger','walmart','serpapi'], locationId: opts.locationId, zip: opts.zip });
   } catch (e) { return null; }
 };
 
-window.KA_claude = async function({ task, messages, imageBase64, mimeType, model } = {}) {
-  const res = await fetch('/.netlify/functions/claude', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ task, messages, imageBase64, mimeType, model }),
-  });
-  if (!res.ok) {
-    const txt = await res.text();
-    throw new Error('Claude API error: ' + txt);
-  }
-  return (await res.json()).content;
+window.KA_claude = async function({ task, messages, imageBase64, mimeType, model, system, max_tokens } = {}) {
+  const data = await window.KA_api('claude', { task, messages, imageBase64, mimeType, model, system, max_tokens });
+  return data.content;
 };
 
 /* ------------------------------------------------------------------ */
