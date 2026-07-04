@@ -5837,9 +5837,15 @@ function ShoppingList(){
   const openInInstacart = async (retailer_key) => {
     setBusyStore('instacart:'+retailer_key);
     try {
+      let items = instacartPayload(cart);
+      // AI confidence pass: flags ambiguous names & offers clearer search terms (fails open)
+      if (window.KA_instacartConfidence) {
+        try { items = await window.KA_instacartConfidence(items) || items; } catch {}
+      }
+      if (!items) { setBusyStore(null); return; } // user cancelled the review
       const res = await KA_api('instacart', {
-        title: `Kitchen Agent · ${cart.length} items`,
-        items: instacartPayload(cart),
+        title: `Kitchen Agent · ${items.length} items`,
+        items,
         retailer: retailer_key,
       });
       if (res.provider === 'fallback') {

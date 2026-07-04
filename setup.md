@@ -1,176 +1,97 @@
-# Kitchen Agent — Setup Guide
+# Kitchen Agent — Setup Guide (v2, secured)
 
-Everything you need to get the full end-to-end system running.
+Everything needed to run the app end-to-end with real accounts, per-user AI keys, and the one-click Instacart handoff.
+
+## Architecture in one paragraph
+
+Static single-file app (`index.html`) on Netlify + 8 Netlify Functions. **Every server function requires a Clerk sign-in.** Each account stores its **own Anthropic API key**, validated once and encrypted (AES-256-GCM) into the Airtable `Users` table — never visible to any browser again. The owner account (`OWNER_EMAIL`) may fall back to the `ANTHROPIC_API_KEY` env var for testing. The Instacart handoff runs server-side with the operator's Instacart Developer Platform key.
 
 ---
 
-## What you're setting up
+## Step 1 — Clerk (accounts)
 
-| Feature | Where it runs |
+1. Create an application at https://dashboard.clerk.com (enable Email + whatever socials you want).
+2. Copy the **Publishable key** → paste it into `index.html` at `KA_CONFIG.CLERK_PUBLISHABLE_KEY` (one spot, near the top, search for `REPLACE_WITH_YOUR_CLERK`).
+3. Copy the **Secret key** → Netlify env var `CLERK_SECRET_KEY`.
+4. Also set Netlify env var `CLERK_PUBLISHABLE_KEY` (same publishable key — the server derives the JWKS URL from it).
+
+**Your first real account:** just sign up in the app with `tanner@onevibemediagroup.com`. That address is the default `OWNER_EMAIL`, which makes your account the owner (admin `listUsers` + env-key fallback). Override with the `OWNER_EMAIL` env var if needed.
+
+## Step 2 — Airtable (server-side storage)
+
+Base with these tables/fields (Single line text unless noted):
+
+| Table | Fields |
 |---|---|
-| App UI | Netlify (drop the zip) |
-| Recipe import, Claude meal plans, pantry vision | Netlify Functions |
-| Instacart shoppable list (Composio) | Netlify Function |
-| Store pickup automation (Playwright) | Your local PC |
-| Auth session storage | Your local PC (`./auth/`) |
+| **Users** | userId, email, name, role, **anthropicKeyEnc (Long text)**, anthropicKeyLast4, createdAt |
+| Pantry | userId, itemId, name, ingredient_id, qty (Number), unit, expires_at, added_at, updatedAt |
+| Plan | userId, planJson (Long text) |
+| Profile | userId, profileJson (Long text) |
+| CookedMarks | userId, marksJson (Long text) |
+| Orders | userId, orderId, json (Long text), createdAt |
+| CustomRecipes | userId, recipeId, name, json (Long text), updatedAt |
 
----
+Netlify env vars: `AIRTABLE_TOKEN` (PAT scoped to this base, data read/write), `AIRTABLE_BASE_ID`.
 
-## Step 1 — Deploy to Netlify
+## Step 3 — Encryption secret
 
-1. Log in at https://app.netlify.com
-2. Click **Add new site → Deploy manually**
-3. Drag and drop **`launch-versions/netlify-deploy-v6.zip (always use the highest-numbered zip — that's the latest)`** onto the upload area
-4. Wait ~30 seconds for the deploy to complete
+```
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+```
+→ Netlify env var `KEY_ENCRYPTION_SECRET`. **Never rotate casually** — rotating invalidates every stored user key (users just re-enter theirs).
 
----
+## Step 4 — Instacart (one-click cart handoff)
 
-## Step 2 — Add environment variables in Netlify
+1. Apply for an Instacart Developer Platform account: https://docs.instacart.com/developer_platform_api/ (this is the long pole — apply early).
+2. Netlify env var `INSTACART_API_KEY`. Optional: `INSTACART_API_BASE=https://connect.dev.instacart.tools` while using their sandbox.
+3. Until approved, the shopping list falls back to a copyable list + storefront link (clearly labeled in-app). Optional interim: `COMPOSIO_API_KEY` (Composio's Instacart wrapper) is used as a second provider automatically.
 
-Go to: **Site → Site settings → Environment variables → Add a variable**
+## Step 5 — AI keys (per account)
 
-| Variable name | Value | Where to get it |
+Nothing to configure server-side. Each user (including you) pastes their Anthropic key in **Settings → API & prices → Your AI key**. It's validated with a 1-token ping, encrypted, stored on their Users row. For your own testing you can instead set `ANTHROPIC_API_KEY` in Netlify — it works **only for the owner account**.
+
+## Step 6 — Deploy
+
+Drag-and-drop the project folder (or connect the repo) in Netlify. Functions deploy automatically from `netlify/functions`. After changing env vars: **Deploys → Trigger deploy**.
+
+## Optional env vars
+
+| Var | Purpose |
+|---|---|
+| `OWNER_EMAIL` | Owner account email (default tanner@onevibemediagroup.com) |
+| `EXTRA_ORIGIN` | Additional allowed CORS origin (custom domain) |
+| `KROGER_CLIENT_ID` / `KROGER_CLIENT_SECRET` / `KROGER_LOCATION_ID` | Free live Kroger prices |
+| `SERPAPI_KEY` | Walmart/Google Shopping live prices (paid) |
+| `BROWSERLESS_API_KEY` | Experimental rendered-page price scraping |
+| `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` | Web push (otherwise in-app reminders only) |
+
+## Security model (what protects your key)
+
+- All functions: Clerk JWT verified against your instance JWKS (RS256) on every request; CORS locked to the site origin; payload caps.
+- `userId` is always derived from the verified session — client-supplied IDs are ignored; row ownership is checked before update/delete.
+- User AI keys: encrypted at rest (AES-256-GCM, scrypt-derived key from `KEY_ENCRYPTION_SECRET`), write-only API (status returns last-4 only), stripped from all generic sync responses.
+- The owner env key is usable **only** by the account whose email matches `OWNER_EMAIL`.
+
+## Feature map (where things live)
+
+| Feature | Frontend | Server |
 |---|---|---|
-| `ANTHROPIC_API_KEY` | `sk-ant-api03-...` | Already in your `.env` from DataCenter Pulse |
-| `COMPOSIO_API_KEY` | `comp_...` | https://app.composio.dev → Settings → API Keys |
-
-After adding both, go to **Deploys → Trigger deploy → Deploy site** to pick them up.
-
----
-
-## Step 3 — Connect Instacart to Composio
-
-1. Go to https://app.composio.dev
-2. Click **Apps** in the left sidebar
-3. Search for **Instacart** and click it
-4. Click **Connect** → follow the login flow to authorize your Instacart account
-5. Once connected, Composio can create shoppable lists on your behalf
-
-That's it for the Composio/Instacart delivery flow. The "Open in Instacart" button in the app will now generate real shoppable list URLs.
-
----
-
-## Step 4 — Set up the local Python server (for Playwright pickup)
-
-The Playwright pickup automation runs on your PC, not in the cloud.
-
-### 4a. Install Python dependencies
-
-Open a Command Prompt in the `Kitchen Agent App` folder:
-
-```
-pip install -r requirements.txt
-playwright install chromium
-```
-
-### 4b. Create your `.env` file
-
-Copy `.env.example` to `.env` and fill in your API keys:
-
-```
-ANTHROPIC_API_KEY=sk-ant-api03-...
-COMPOSIO_API_KEY=comp_...
-```
-
-### 4c. Start the local server
-
-Double-click **`start_kitchen_agent.bat`**
-
-This starts two servers:
-- Port **8000** — serves the local HTML app (for iPhone access)
-- Port **8765** — local API for Playwright automation
-
-Keep this window open whenever you want to use pickup mode.
-
----
-
-## Step 5 — Set up Playwright login (one time per retailer)
-
-You only need to do this once per store. After that, your session is saved.
-
-### In the app (Settings → Pickup Login):
-1. Open the Kitchen Agent app (Netlify URL or local)
-2. Go to **Settings → Pickup Authentication**
-3. Click **"Setup Kroger Login"** (or Walmart, Instacart, etc.)
-4. A browser window opens on your PC showing the retailer login page
-5. Log in normally with your username and password
-6. Come back to the app and click **"I'm logged in"**
-7. Your session is saved to `./auth/kroger_state.json`
-
-Next time you use pickup mode, the robot reuses this saved session — no re-login needed.
-
-### Or from the command line:
-```
-python automation/playwright_robot.py --login --retailer kroger
-```
-
----
-
-## Step 6 — Using the app
-
-### Delivery via Instacart (Composio path)
-1. Plan your week in the app
-2. Go to **Shopping List**
-3. Click **"Open in Instacart"** → a shoppable list URL is created via Composio
-4. The link opens in your browser (or Instacart app on mobile)
-5. Select Aldi/Kroger/etc., review, and checkout
-
-### Pickup via Playwright
-1. Go to **Shopping List → Pickup Mode**
-2. Select your retailer (Kroger, Walmart)
-3. Click **"Add to Cart (Pickup)"**
-4. The local server opens a headed browser, finds each item, and adds it to your cart
-5. Review the cart in the browser and complete checkout
-
-### After buying at one store (multi-store split)
-1. In **Shopping List**, click **"Mark as Bought at [Store]"**
-2. The app calls the cleanup script which removes those items from your Instacart saved list
-3. The remaining items are ready for your second store
-
-### Batch pantry scanning
-1. Go to **Scan Item → Batch Mode**
-2. Upload up to 10 photos of pantry items
-3. Claude Haiku scans all of them in parallel (~3-5 seconds total)
-4. Low-confidence items automatically re-scan with Claude Sonnet
-5. Review and edit the results, then click **"Add all to Pantry"**
-
----
-
-## Proxy rotation (optional)
-
-If you want to rotate IP addresses for the Playwright robot (to reduce bot-detection risk):
-
-1. Create the file `config/proxies.txt`
-2. Add one proxy per line:
-   ```
-   http://user:pass@proxy1.example.com:8080
-   http://user:pass@proxy2.example.com:8080
-   ```
-3. The robot picks a random proxy for each new browser session
-
-The app works fine without proxies — this is just an optional enhancement.
-
----
-
-## Environment variables reference
-
-| Variable | Required | Description |
-|---|---|---|
-| `ANTHROPIC_API_KEY` | Yes | Claude API key for vision, recipes, meal plans |
-| `COMPOSIO_API_KEY` | Yes for Instacart | Composio key for shoppable list creation |
-
-Both go in `.env` (local) AND Netlify environment variables (deployed).
-
----
+| Barcode scan | ScanItem (ZXing + Open Food Facts + learned map) | — |
+| Photo item ID | ScanItem photo mode | `claude` (identify-item) |
+| **Bulk scan** (photos → review → approve) | BulkScan view (Pantry → Bulk scan) | `pantry` (batch of 10, Haiku→Sonnet) |
+| Receipt scan | ScanReceipt (AI vision primary, Tesseract fallback) | `claude` (receipt-extract) |
+| Recipe URL/text import | AddRecipeSheet + library overlay | `import` (real page fetch + JSON-LD) |
+| **PDF cookbook import** | AddRecipeSheet → PDF tab (pdf.js) | `claude` (recipe-pdf-page) |
+| Voice dictation / voice pantry updates | AddRecipeSheet mic · Pantry voice | `claude` (pantry-update) |
+| Meal planner (mix / library-only / invent) | MealPlan + plan modal (Swap / 🚫 Never) | `claude` (meal-plan-*) |
+| Shopping list quantities | Qty engine (parse → aggregate → pantry subtract) | — |
+| One-click Instacart | ShoppingList → Open in Instacart | `instacart` (IDP products link) |
+| Recipe repair (steps + ingredients) | Settings → Data → Recipe cleanup | `claude` (normalize-ingredients) |
 
 ## Troubleshooting
 
-**"Composio API not configured"** → Add `COMPOSIO_API_KEY` in Netlify environment variables and redeploy.
-
-**"No saved session for kroger"** → Run Step 5 (Pickup Login) first.
-
-**"Playwright not installed"** → Run `pip install playwright && playwright install chromium` in the app folder.
-
-**Local server not reachable from Netlify** → The Playwright local server only works when the app is accessed from your PC. Pickup mode is a local-only feature.
-
-**Bot detection / CAPTCHA on retailer site** → This can happen on first run. Complete the CAPTCHA manually in the browser window. The session will be saved after that and usually won't prompt again.
+- **"Sign in to use this feature"** → Clerk keys missing/wrong, or you're signed out.
+- **"No AI key on this account"** → Settings → API & prices → connect your Anthropic key.
+- **"Server storage not configured"** → `AIRTABLE_TOKEN` / `AIRTABLE_BASE_ID` missing, or Users table lacks the fields above.
+- **Instacart button opens storefront + copy list** → `INSTACART_API_KEY` not set (fallback mode working as designed).
+- **Everything broken after env changes** → re-deploy; Netlify functions read env at deploy time.
