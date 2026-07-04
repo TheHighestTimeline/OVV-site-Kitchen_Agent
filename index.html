@@ -3578,9 +3578,28 @@ const { Icon, Card, Section, Button, Badge, Chip, Input, HintBubble, useApp, pan
 /* ─────────────────────────────────────────────────────────────────────────
    ADD RECIPE — URL / paste / photo, parsed by Claude into structured data.
    ───────────────────────────────────────────────────────────────────────── */
+// Lazy pdf.js loader (only fetched when someone actually imports a PDF)
+let _pdfjsPromise = null;
+function loadPdfJs(){
+  if (_pdfjsPromise) return _pdfjsPromise;
+  _pdfjsPromise = new Promise((resolve, reject) => {
+    const st = document.createElement('script');
+    st.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
+    st.onload = () => {
+      try {
+        window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+        resolve(window.pdfjsLib);
+      } catch (e) { reject(e); }
+    };
+    st.onerror = () => reject(new Error('Could not load the PDF reader'));
+    document.head.appendChild(st);
+  });
+  return _pdfjsPromise;
+}
+
 function AddRecipeSheet({ onClose, onAdded }){
   const { notify } = useApp();
-  const [mode, setMode] = useState('url'); // 'url' | 'text' | 'photo'
+  const [mode, setMode] = useState('url'); // 'url' | 'text' | 'photo' | 'pdf'
   const [url, setUrl] = useState('');
   const [text, setText] = useState('');
   const [file, setFile] = useState(null);
@@ -3588,6 +3607,44 @@ function AddRecipeSheet({ onClose, onAdded }){
   const [busy, setBusy] = useState(false);
   const [parsed, setParsed] = useState(null); // structured recipe after Claude returns
   const fileRef = React.useRef(null);
+
+  // PDF cookbook state
+  const pdfRef = React.useRef(null);
+  const [pdfFile, setPdfFile] = useState(null);
+  const [pdfPages, setPdfPages] = useState(0);
+  const [pdfProgress, setPdfProgress] = useState({ stage: '', done: 0, total: 0 });
+  const [pdfRecipes, setPdfRecipes] = useState([]); // [{...recipe, _include}]
+
+  // Voice dictation into the Paste tab
+  const [dictating, setDictating] = useState(false);
+  const recogRef = React.useRef(null);
+  const voiceSupported = typeof window !== 'undefined' && (window.SpeechRecognition || window.webkitSpeechRecognition);
+  const toggleDictation = () => {
+    if (dictating) {
+      try { recogRef.current && recogRef.current.stop(); } catch {}
+      setDictating(false);
+      return;
+    }
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) { notify('Voice input is not supported in this browser', 'error'); return; }
+    const rec = new SR();
+    rec.continuous = true;
+    rec.interimResults = false;
+    rec.lang = 'en-US';
+    rec.onresult = (e) => {
+      let chunk = '';
+      for (let k = e.resultIndex; k < e.results.length; k++) {
+        if (e.results[k].isFinal) chunk += e.results[k][0].transcript + ' ';
+      }
+      if (chunk) setText(t => (t ? t + ' ' : '') + chunk.trim());
+    };
+    rec.onend = () => setDictating(false);
+    rec.onerror = (e) => { setDictating(false); if (e.error !== 'aborted') notify('Voice input: ' + e.error, 'error'); };
+    recogRef.current = rec;
+    rec.start();
+    setDictating(true);
+    notify('Listening — dictate the recipe, tap the mic again to stop', 'info');
+  };
 
   const hasKey = Claude.isEnabled();
 
@@ -3598,8 +3655,93 @@ function AddRecipeSheet({ onClose, onAdded }){
     setFilePreview(URL.createObjectURL(f));
   };
 
+  const handlePdf = (e) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    setPdfFile(f);
+    setPdfRecipes([]);
+    setPdfPages(0);
+  };
+
+  // Render PDF pages to JPEG image blocks, then extract recipes 2 pages per AI call.
+  const parsePdf = async () => {
+    if (!pdfFile) return;
+    setBusy(true); setPdfRecipes([]);
+    try {
+      setPdfProgress({ stage: 'Opening PDF…', done: 0, total: 0 });
+      const pdfjs = await loadPdfJs();
+      const buf = await pdfFile.arrayBuffer();
+      const doc = await pdfjs.getDocument({ data: buf }).promise;
+      const total = Math.min(doc.numPages, 60);
+      setPdfPages(doc.numPages);
+      if (doc.numPages > 60) notify('Large book — importing the first 60 pages this run. Re-import for the rest.', 'info');
+
+      // 1. Render pages
+      const pageBlocks = [];
+      for (let p = 1; p <= total; p++) {
+        setPdfProgress({ stage: 'Rendering pages…', done: p, total });
+        const page = await doc.getPage(p);
+        let viewport = page.getViewport({ scale: 1.6 });
+        if (viewport.width > 1300) viewport = page.getViewport({ scale: 1.6 * (1300 / viewport.width) });
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.round(viewport.width);
+        canvas.height = Math.round(viewport.height);
+        await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.8);
+        pageBlocks.push({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: dataUrl.split(',')[1] } });
+      }
+
+      // 2. Extract, 2 pages per call
+      const found = [];
+      const chunks = [];
+      for (let k = 0; k < pageBlocks.length; k += 2) chunks.push(pageBlocks.slice(k, k + 2));
+      let doneChunks = 0;
+      // modest parallelism: 3 chunks at a time
+      for (let k = 0; k < chunks.length; k += 3) {
+        const wave = chunks.slice(k, k + 3);
+        const results = await Promise.all(wave.map(ch =>
+          Claude.parsePdfPages(ch).catch(e => { console.warn('PDF chunk failed:', e.message); return []; })
+        ));
+        results.forEach(arr => arr.forEach(r => {
+          // de-dupe by name
+          if (!found.some(f => f.name && r.name && f.name.toLowerCase() === r.name.toLowerCase())) {
+            r.source = r.source || (pdfFile.name || 'PDF cookbook').replace(/\.pdf$/i, '');
+            found.push(r);
+          }
+        }));
+        doneChunks += wave.length;
+        setPdfProgress({ stage: `Extracting recipes… found ${found.length}`, done: Math.min(doneChunks * 2, total), total });
+        setPdfRecipes(found.map(r => ({ ...r, _include: true })));
+      }
+      if (!found.length) notify('No complete recipes found in this PDF. Is it a recipe book?', 'info');
+      else notify(`Found ${found.length} recipes — review and add below`, 'success');
+    } catch (e) {
+      notify('PDF import failed: ' + e.message, 'error');
+    } finally {
+      setBusy(false);
+      setPdfProgress({ stage: '', done: 0, total: 0 });
+    }
+  };
+
+  const savePdfRecipes = () => {
+    const chosen = pdfRecipes.filter(r => r._include);
+    if (!chosen.length) return;
+    let customs = [];
+    try { customs = JSON.parse(localStorage.getItem('kitchenAgent:v2:customRecipes') || '[]'); } catch {}
+    chosen.forEach(r => {
+      const { _include, ...clean } = r;
+      customs.push(clean);
+      if (window.KA_addRecipe) window.KA_addRecipe(clean);
+    });
+    localStorage.setItem('kitchenAgent:v2:customRecipes', JSON.stringify(customs));
+    notify(`Added ${chosen.length} recipe${chosen.length === 1 ? '' : 's'} to your library`, 'success');
+    onAdded && onAdded(chosen[0]);
+    onClose();
+  };
+
   const parse = async () => {
-    if (!hasKey) { notify('Add an Anthropic API key in Settings first', 'error'); return; }
+    if (!hasKey) { notify('Connect your AI key in Settings first', 'error'); return; }
+    if (mode === 'pdf') { parsePdf(); return; }
     setBusy(true); setParsed(null);
     try {
       const r = await Claude.parseRecipe(
@@ -3652,15 +3794,15 @@ function AddRecipeSheet({ onClose, onAdded }){
 
         {!hasKey && (
           <div className="px-4 py-3 bg-amber-50 text-amber-800 text-sm border-b border-amber-200">
-            Add an Anthropic API key in Settings to enable recipe import.
+            Connect your AI key in Settings → API & prices to enable recipe import.
           </div>
         )}
 
         {!parsed ? (
           <>
             <div className="px-4 pt-3">
-              <div className="grid grid-cols-3 gap-1.5 p-1 bg-stone-100 rounded-xl">
-                {[['url','🔗 URL'],['text','📝 Paste'],['photo','📷 Photo']].map(([id,label]) => (
+              <div className="grid grid-cols-4 gap-1.5 p-1 bg-stone-100 rounded-xl">
+                {[['url','🔗 URL'],['text','📝 Paste'],['photo','📷 Photo'],['pdf','📖 PDF']].map(([id,label]) => (
                   <button key={id} onClick={()=>setMode(id)}
                     className={'px-3 py-2.5 rounded-lg text-sm font-medium min-h-[44px] transition '+(mode===id?'bg-white text-brand-700 shadow-sm':'text-stone-600')}>
                     {label}
@@ -3676,17 +3818,72 @@ function AddRecipeSheet({ onClose, onAdded }){
                     placeholder="https://cooking.nytimes.com/recipes/..."
                     inputMode="url" autoComplete="off"/>
                   <p className="text-xs text-stone-500">
-                    Claude tries to recall the recipe from its training. For brand-new posts, use Paste instead.
+                    Works with recipe sites, blogs, YouTube, and Instagram — the page is fetched and parsed for real.
+                    If a site blocks robots, use Paste instead.
                   </p>
                 </div>
               )}
               {mode === 'text' && (
                 <div className="space-y-2">
-                  <label className="text-xs text-stone-500 uppercase tracking-wide">Paste the recipe text</label>
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs text-stone-500 uppercase tracking-wide">Paste or dictate the recipe</label>
+                    {voiceSupported && (
+                      <button onClick={toggleDictation}
+                        className={'px-3 py-1.5 rounded-full text-xs font-medium border min-h-[36px] ' + (dictating ? 'bg-red-500 text-white border-red-500 animate-pulse' : 'bg-white text-stone-700 border-stone-300')}>
+                        {dictating ? '⏺ Listening… tap to stop' : '🎤 Dictate'}
+                      </button>
+                    )}
+                  </div>
                   <textarea value={text} onChange={e=>setText(e.target.value)} rows={10}
                     placeholder="Paste ingredients + steps from anywhere — blog, email, Notes app, screenshot OCR — Claude will structure it."
                     className="w-full px-3 py-3 border border-stone-300 rounded-lg text-base"
                     style={{minHeight:'180px'}}/>
+                </div>
+              )}
+              {mode === 'pdf' && (
+                <div className="space-y-3">
+                  <input type="file" accept="application/pdf,.pdf" ref={pdfRef} onChange={handlePdf} className="hidden"/>
+                  {!pdfFile ? (
+                    <Button onClick={()=>pdfRef.current?.click()} className="w-full justify-center min-h-[56px]">
+                      📖 Choose a PDF recipe book
+                    </Button>
+                  ) : (
+                    <div className="text-sm text-stone-700 flex items-center gap-2 flex-wrap">
+                      <span className="font-medium truncate max-w-[220px]">{pdfFile.name}</span>
+                      {pdfPages > 0 && <span className="text-stone-500 text-xs">{pdfPages} pages</span>}
+                      <button onClick={()=>{ setPdfFile(null); setPdfRecipes([]); }} className="text-xs text-brand-600 underline">change</button>
+                    </div>
+                  )}
+                  {busy && pdfProgress.stage && (
+                    <div className="text-xs text-stone-600">
+                      <div className="flex items-center gap-2"><Icon name="refresh" cls="w-4 h-4 animate-spin"/>{pdfProgress.stage}</div>
+                      {pdfProgress.total > 0 && (
+                        <div className="h-1.5 bg-stone-200 rounded-full mt-2 overflow-hidden">
+                          <div className="h-full bg-brand-500 rounded-full transition-all" style={{width: (100*pdfProgress.done/Math.max(1,pdfProgress.total))+'%'}}/>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {pdfRecipes.length > 0 && (
+                    <div className="space-y-2">
+                      <div className="text-xs text-stone-500 uppercase tracking-wide">{pdfRecipes.length} recipes found — untick any you don't want</div>
+                      <div className="max-h-64 overflow-y-auto space-y-1.5 border border-stone-200 rounded-xl p-2">
+                        {pdfRecipes.map((r, idx) => (
+                          <label key={idx} className="flex items-center gap-2 p-2 rounded-lg hover:bg-stone-50 cursor-pointer">
+                            <input type="checkbox" checked={r._include}
+                              onChange={e=>setPdfRecipes(list => list.map((x,i)=> i===idx ? {...x, _include: e.target.checked} : x))}
+                              className="w-4 h-4 accent-brand-500"/>
+                            <span className="text-sm flex-1 truncate">{r.name}</span>
+                            <span className="text-[11px] text-stone-400">{(r.ingredients||[]).length} ing · {(r.steps||[]).length} steps</span>
+                          </label>
+                        ))}
+                      </div>
+                      <Button onClick={savePdfRecipes} disabled={!pdfRecipes.some(r=>r._include)} className="w-full justify-center min-h-[48px]">
+                        <Icon name="check" cls="w-4 h-4"/>Add {pdfRecipes.filter(r=>r._include).length} recipes to my library
+                      </Button>
+                    </div>
+                  )}
+                  <p className="text-[11px] text-stone-500">Each page is read by AI — measurements are kept exactly, layout damage is repaired. ~2-4s per page.</p>
                 </div>
               )}
               {mode === 'photo' && (
@@ -3709,9 +3906,9 @@ function AddRecipeSheet({ onClose, onAdded }){
               )}
             </div>
             <div className="border-t border-stone-200 px-4 py-3 bg-white">
-              <Button onClick={parse} disabled={busy || !hasKey || (mode==='url' && !url.trim()) || (mode==='text' && !text.trim()) || (mode==='photo' && !file)}
+              <Button onClick={parse} disabled={busy || !hasKey || (mode==='url' && !url.trim()) || (mode==='text' && !text.trim()) || (mode==='photo' && !file) || (mode==='pdf' && !pdfFile)}
                 className="w-full justify-center min-h-[48px]">
-                {busy ? (<><Icon name="refresh" cls="w-4 h-4 animate-spin"/>Asking Claude…</>) : 'Parse with Claude'}
+                {busy ? (<><Icon name="refresh" cls="w-4 h-4 animate-spin"/>{mode==='pdf' ? 'Reading the book…' : 'Asking Claude…'}</>) : (mode==='pdf' ? 'Extract all recipes' : 'Parse with Claude')}
               </Button>
             </div>
           </>
@@ -11691,16 +11888,7 @@ If the image doesn't contain a readable recipe, return: {"error": "no recipe det
       };
     } else {
       const body = isUrlTab ? { url } : { text };
-      const res = await fetch('/.netlify/functions/import', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({ error: res.statusText }));
-        throw new Error(err.error || 'Import failed');
-      }
-      const data = await res.json();
+      const data = await window.KA_api('import', body);
       recipe = data.recipe;
     }
 
