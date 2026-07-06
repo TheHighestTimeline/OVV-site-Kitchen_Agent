@@ -1,5 +1,7 @@
 # Kitchen Agent — End-to-End Audit (July 2026)
 
+> **STATUS UPDATE (same day):** All P0 items and most P1 items below have been implemented — Clerk auth on every function, per-account encrypted AI keys (BYO-key model), server-side Instacart with real quantities, the quantity engine, bulk photo scanning, AI receipt vision, PDF cookbook import, voice dictation, planner library modes + exclusions, shared shelf-life table, and the recipe repair tool. See `setup.md` for the new env vars and Clerk/Airtable/Instacart setup. Still open: Vite build migration, Sentry/error tracking, automated tests, billing (P2), and wiring live price sources (optional keys).
+
 **Scope:** full codebase — `index.html` (11,371-line single-file React SPA), 8 Netlify functions, Python automation folder, service worker, setup docs.
 
 **Verdict:** the bones are good — barcode scanning, receipt OCR with an approve/edit flow, a two-phase AI meal planner, a 266-recipe seeded bank, and a real URL importer all exist. But it is not sellable in its current state. There are 4 launch-blocking problems (security/cost-abuse, broken Instacart handoff, wrong shopping-list quantities, no real accounts), several features you described that don't exist yet (bulk photo scanning, PDF import), and ~40% of the backend is orphaned code the UI never calls.
